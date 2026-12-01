@@ -41,3 +41,370 @@ a {
 a:hover {
   color: #535bf2;
 }
+
+/* ================= TABLE HIGHLIGHT ROWS & Z-INDEX HIERARCHY ================= */
+
+/* Z-INDEX STACKING HIERARCHY FOR TABLES:
+   1. Normal scrolling body cells: z-index: 1 (always stay underneath fixed columns)
+   2. Fixed body cells: z-index: 10 (Employee, Date, Action stay on top)
+   3. First fixed body cell: z-index: 11
+   4. Normal scrolling header cells: z-index: 15
+   5. Fixed header cells: z-index: 20
+   6. First fixed header cell: z-index: 21
+*/
+
+/* Body: Normal non-fixed scrolling cells stay strictly at z-index: 1 */
+.ant-table-tbody > tr > td:not(.ant-table-cell-fix-left):not(.ant-table-cell-fix-right),
+.screenshot-table .ant-table-tbody > tr > td:not(.ant-table-cell-fix-left):not(.ant-table-cell-fix-right) {
+  position: relative !important;
+  z-index: 1 !important;
+}
+
+/* Body: Fixed/Sticky columns stay strictly at z-index: 10 */
+.ant-table-cell-fix-left,
+.ant-table-cell-fix-right,
+.screenshot-table .ant-table-cell-fix-left,
+.screenshot-table .ant-table-cell-fix-right {
+  position: sticky !important;
+  z-index: 10 !important;
+}
+
+.ant-table-cell-fix-left:first-child,
+.screenshot-table .ant-table-cell-fix-left:first-child {
+  z-index: 11 !important;
+}
+
+/* Header: Normal non-fixed header cells stay at z-index: 15 */
+.ant-table-thead > tr > th:not(.ant-table-cell-fix-left):not(.ant-table-cell-fix-right),
+.screenshot-table .ant-table-thead > tr > th:not(.ant-table-cell-fix-left):not(.ant-table-cell-fix-right) {
+  position: relative !important;
+  z-index: 15 !important;
+}
+
+/* Header: Fixed/Sticky header cells stay strictly at z-index: 20 */
+.ant-table-thead .ant-table-cell-fix-left,
+.ant-table-thead .ant-table-cell-fix-right,
+.screenshot-table .ant-table-thead .ant-table-cell-fix-left,
+.screenshot-table .ant-table-thead .ant-table-cell-fix-right {
+  position: sticky !important;
+  z-index: 20 !important;
+}
+
+.ant-table-thead .ant-table-cell-fix-left:first-child,
+.screenshot-table .ant-table-thead .ant-table-cell-fix-left:first-child {
+  z-index: 21 !important;
+}
+
+/* Sticky / Fixed columns in Dark Mode: MUST HAVE SOLID OPAQUE BACKGROUND so scrolled cells never show through */
+.dark-modern-app .ant-table-cell-fix-left,
+.dark-modern-app .ant-table-cell-fix-right,
+.dark-modern-app .screenshot-table .ant-table-cell-fix-left,
+.dark-modern-app .screenshot-table .ant-table-cell-fix-right {
+  background-color: #0b1320 !important;
+}
+
+.dark-modern-app .ant-table-thead > tr > th.ant-table-cell-fix-left,
+.dark-modern-app .ant-table-thead > tr > th.ant-table-cell-fix-right,
+.dark-modern-app .screenshot-table .ant-table-thead > tr > th.ant-table-cell-fix-left,
+.dark-modern-app .screenshot-table .ant-table-thead > tr > th.ant-table-cell-fix-right {
+  background-color: #0f1a2d !important;
+}
+
+.dark-modern-app .ant-table-tbody > tr:hover > td.ant-table-cell-fix-left,
+.dark-modern-app .ant-table-tbody > tr:hover > td.ant-table-cell-fix-right,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr:hover > td.ant-table-cell-fix-left,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr:hover > td.ant-table-cell-fix-right {
+  background-color: #152238 !important;
+}
+
+/* Light Mode Sticky / Fixed columns */
+.light-modern-app .ant-table-cell-fix-left,
+.light-modern-app .ant-table-cell-fix-right,
+.light-modern-app .screenshot-table .ant-table-cell-fix-left,
+.light-modern-app .screenshot-table .ant-table-cell-fix-right {
+  background-color: #ffffff !important;
+}
+
+.light-modern-app .ant-table-thead > tr > th.ant-table-cell-fix-left,
+.light-modern-app .ant-table-thead > tr > th.ant-table-cell-fix-right,
+.light-modern-app .screenshot-table .ant-table-thead > tr > th.ant-table-cell-fix-left,
+.light-modern-app .screenshot-table .ant-table-thead > tr > th.ant-table-cell-fix-right {
+  background-color: #f8fafc !important;
+}
+
+.light-modern-app .ant-table-tbody > tr:hover > td.ant-table-cell-fix-left,
+.light-modern-app .ant-table-tbody > tr:hover > td.ant-table-cell-fix-right,
+.light-modern-app .screenshot-table .ant-table-tbody > tr:hover > td.ant-table-cell-fix-left,
+.light-modern-app .screenshot-table .ant-table-tbody > tr:hover > td.ant-table-cell-fix-right {
+  background-color: #f1f5f9 !important;
+}
+
+/* EDITED / FILLED ROWS (Purple - 100% Solid Opaque) */
+.dark-edited-row,
+.dark-edited-row > td,
+.dark-edited-row > td.ant-table-cell,
+.dark-edited-row > td.ant-table-cell-fix-left,
+.dark-edited-row > td.ant-table-cell-fix-right,
+.dark-filled-row,
+.dark-filled-row > td,
+.dark-filled-row > td.ant-table-cell,
+.dark-filled-row > td.ant-table-cell-fix-left,
+.dark-filled-row > td.ant-table-cell-fix-right,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-filled-row > td,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-edited-row > td {
+  background-color: #21163a !important;
+}
+
+.dark-edited-row:hover > td,
+.dark-edited-row:hover > td.ant-table-cell,
+.dark-filled-row:hover > td,
+.dark-filled-row:hover > td.ant-table-cell,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-filled-row:hover > td,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-edited-row:hover > td {
+  background-color: #2d1d4f !important;
+}
+
+.edited-row,
+.edited-row > td,
+.edited-row > td.ant-table-cell,
+.edited-row > td.ant-table-cell-fix-left,
+.edited-row > td.ant-table-cell-fix-right,
+.light-filled-row,
+.light-filled-row > td,
+.light-filled-row > td.ant-table-cell,
+.light-filled-row > td.ant-table-cell-fix-left,
+.light-filled-row > td.ant-table-cell-fix-right,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.light-filled-row > td,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.edited-row > td {
+  background-color: #f6ebff !important;
+}
+
+.edited-row:hover > td,
+.light-filled-row:hover > td,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.light-filled-row:hover > td,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.edited-row:hover > td {
+  background-color: #edd5ff !important;
+}
+
+/* ABSENT / MISSING ROWS (Red / Crimson - 100% Solid Opaque) */
+.dark-missing-row,
+.dark-missing-row > td,
+.dark-missing-row > td.ant-table-cell,
+.dark-missing-row > td.ant-table-cell-fix-left,
+.dark-missing-row > td.ant-table-cell-fix-right,
+.dark-absent-row,
+.dark-absent-row > td,
+.dark-absent-row > td.ant-table-cell,
+.dark-absent-row > td.ant-table-cell-fix-left,
+.dark-absent-row > td.ant-table-cell-fix-right,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-absent-row > td,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-missing-row > td {
+  background-color: #2a131c !important;
+}
+
+.dark-missing-row:hover > td,
+.dark-absent-row:hover > td,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-absent-row:hover > td,
+.dark-modern-app .screenshot-table .ant-table-tbody > tr.dark-missing-row:hover > td {
+  background-color: #381a26 !important;
+}
+
+.light-missing-row,
+.light-missing-row > td,
+.light-missing-row > td.ant-table-cell,
+.light-missing-row > td.ant-table-cell-fix-left,
+.light-missing-row > td.ant-table-cell-fix-right,
+.light-absent-row,
+.light-absent-row > td,
+.light-absent-row > td.ant-table-cell,
+.light-absent-row > td.ant-table-cell-fix-left,
+.light-absent-row > td.ant-table-cell-fix-right,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.light-absent-row > td,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.light-missing-row > td {
+  background-color: #fee2e2 !important;
+}
+
+.light-missing-row:hover > td,
+.light-absent-row:hover > td,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.light-absent-row:hover > td,
+.light-modern-app .screenshot-table .ant-table-tbody > tr.light-missing-row:hover > td {
+  background-color: #fecaca !important;
+}
+
+/* LOW HOURS ROWS (Red Tint - 100% Solid Opaque) */
+.dark-low-hours-row,
+.dark-low-hours-row > td,
+.dark-low-hours-row > td.ant-table-cell,
+.dark-low-hours-row > td.ant-table-cell-fix-left,
+.dark-low-hours-row > td.ant-table-cell-fix-right {
+  background-color: #2e141a !important;
+}
+
+.dark-low-hours-row:hover > td {
+  background-color: #3c1a22 !important;
+}
+
+.low-hours-row,
+.low-hours-row > td,
+.low-hours-row > td.ant-table-cell,
+.low-hours-row > td.ant-table-cell-fix-left,
+.low-hours-row > td.ant-table-cell-fix-right {
+  background-color: #fff1f0 !important;
+}
+
+.low-hours-row:hover > td {
+  background-color: #ffccc7 !important;
+}
+
+/* WEEKEND ROWS (Warm Amber/Gold - 100% Solid Opaque) */
+.dark-weekend-row,
+.dark-weekend-row > td,
+.dark-weekend-row > td.ant-table-cell,
+.dark-weekend-row > td.ant-table-cell-fix-left,
+.dark-weekend-row > td.ant-table-cell-fix-right {
+  background-color: #231c13 !important;
+}
+
+.dark-weekend-row:hover > td {
+  background-color: #302619 !important;
+}
+
+.weekend-row,
+.weekend-row > td,
+.weekend-row > td.ant-table-cell,
+.weekend-row > td.ant-table-cell-fix-left,
+.weekend-row > td.ant-table-cell-fix-right {
+  background-color: #fffbe6 !important;
+}
+
+.weekend-row:hover > td {
+  background-color: #fff1b8 !important;
+}
+
+/* PAID LEAVE ROWS (Green - 100% Solid Opaque) */
+.dark-paid-leave-row,
+.dark-paid-leave-row > td,
+.dark-paid-leave-row > td.ant-table-cell,
+.dark-paid-leave-row > td.ant-table-cell-fix-left,
+.dark-paid-leave-row > td.ant-table-cell-fix-right {
+  background-color: #122119 !important;
+}
+
+.dark-paid-leave-row:hover > td {
+  background-color: #1a2f24 !important;
+}
+
+.light-paid-leave-row,
+.light-paid-leave-row > td,
+.light-paid-leave-row > td.ant-table-cell,
+.light-paid-leave-row > td.ant-table-cell-fix-left,
+.light-paid-leave-row > td.ant-table-cell-fix-right {
+  background-color: #f6ffed !important;
+}
+
+.light-paid-leave-row:hover > td {
+  background-color: #d9f7be !important;
+}
+
+/* Modern Dark Screenshot Table */
+.dark-modern-app {
+  background-color: #0b1320 !important;
+  color: #f8fafc;
+  min-height: 100vh;
+}
+
+.dark-modern-app .ant-layout,
+.dark-modern-app .ant-layout-header,
+.dark-modern-app .ant-layout-content {
+  background-color: #0b1320 !important;
+}
+
+.dark-modern-app .screenshot-table .ant-table {
+  background: transparent !important;
+  color: #f1f5f9 !important;
+}
+
+.dark-modern-app .screenshot-table .ant-table-container {
+  border-radius: 8px;
+}
+
+.dark-modern-app .screenshot-table .ant-table-thead > tr > th {
+  background: #0f1a2d !important;
+  color: #94a3b8 !important;
+  font-weight: 500 !important;
+  font-size: 13px !important;
+  border-bottom: 1px solid #1e293b !important;
+  padding: 14px 16px !important;
+}
+
+.dark-modern-app .screenshot-table .ant-table-tbody > tr > td {
+  background: #0b1320 !important;
+  border-bottom: 1px solid #162238 !important;
+  color: #e2e8f0 !important;
+  padding: 14px 16px !important;
+}
+
+.dark-modern-app .screenshot-table .ant-table-tbody > tr:hover > td {
+  background: #152238 !important;
+}
+
+/* Modern Light Screenshot Table */
+.light-modern-app {
+  background-color: #f8fafc !important;
+  color: #0f172a;
+  min-height: 100vh;
+}
+
+.light-modern-app .ant-layout {
+  background-color: #f8fafc !important;
+}
+
+.light-modern-app .ant-layout-header {
+  background-color: #ffffff !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+}
+
+.light-modern-app .ant-layout-content {
+  background-color: #f8fafc !important;
+}
+
+.light-modern-app .screenshot-table .ant-table {
+  background: #ffffff !important;
+  color: #0f172a !important;
+}
+
+.light-modern-app .screenshot-table .ant-table-container {
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+}
+
+.light-modern-app .screenshot-table .ant-table-thead > tr > th {
+  background: #f8fafc !important;
+  color: #475569 !important;
+  font-weight: 600 !important;
+  font-size: 13px !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+  padding: 14px 16px !important;
+}
+
+.light-modern-app .screenshot-table .ant-table-tbody > tr > td {
+  background: #ffffff !important;
+  border-bottom: 1px solid #f1f5f9 !important;
+  color: #0f172a !important;
+  padding: 14px 16px !important;
+}
+
+.light-modern-app .screenshot-table .ant-table-tbody > tr:hover > td {
+  background: #f1f5f9 !important;
+}
+
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.hide-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+

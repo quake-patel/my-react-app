@@ -75,7 +75,7 @@ const calculateTimes = (times) => {
 // ... inside component ...
 export default function UploadFile() {
   const [uploading, setUploading] = useState(false);
-  const [darkMode, setDarkMode] = useState(false);
+  const [darkMode, setDarkMode] = useState(true);
   const [userEmail, setUserEmail] = useState(null);
   const navigate = useNavigate();
 

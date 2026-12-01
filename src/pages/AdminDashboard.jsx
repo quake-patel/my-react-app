@@ -31,6 +31,7 @@ import {
   Dropdown,
   Menu,
   Tooltip,
+  Alert,
 } from "antd";
 
 import {
@@ -53,6 +54,8 @@ import {
   AuditOutlined,
   MessageOutlined,
   FileExcelOutlined,
+  SearchOutlined,
+  TableOutlined,
 } from "@ant-design/icons";
 import * as XLSX from "xlsx";
 import Papa from "papaparse";
@@ -157,6 +160,476 @@ const calculateTimes = (times) => {
     inTime: cleanTimes[0],
     outTime: cleanTimes[cleanTimes.length - 1],
     totalHours: `${hours}:${String(minutes).padStart(2, "0")}`,
+  };
+};
+
+const DATE_FORMATS = [
+  "YYYY-MM-DD",
+  "DD-MM-YYYY",
+  "MM/DD/YYYY",
+  "DD/MM/YYYY",
+  "YYYY/MM/DD",
+  "MM-DD-YYYY",
+  "D-MMM-YYYY",
+  "YYYY-M-D",
+  "D-M-YYYY",
+  "dddd, MMMM DD, YYYY",
+  "MMMM DD, YYYY",
+];
+
+const parseStandardDate = (dateVal) => {
+  if (!dateVal) return dayjs(null);
+  if (dayjs.isDayjs(dateVal)) return dateVal;
+  if (dateVal instanceof Date) return dayjs(dateVal);
+  let d = dayjs(dateVal, DATE_FORMATS, true);
+  if (d.isValid()) return d;
+  d = dayjs(dateVal, DATE_FORMATS, false);
+  if (d.isValid()) return d;
+  return dayjs(dateVal);
+};
+
+const formatStandardDate = (dateVal) => {
+  const d = parseStandardDate(dateVal);
+  return d.isValid() ? d.format("YYYY-MM-DD") : String(dateVal || "");
+};
+
+const formatDuration = (hoursDecimal) => {
+  if (!hoursDecimal || hoursDecimal <= 0) return "0:00:00";
+  const totalSeconds = Math.round(hoursDecimal * 3600);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+};
+
+const calculateFilledHoursLedger = (records, holidays = []) => {
+  if (!records || records.length === 0) return records;
+
+  const list = records.map((r) => {
+    const d = parseStandardDate(r.date);
+    const isWeekend =
+      r.isWeekend !== undefined
+        ? r.isWeekend
+        : d.isValid() && (d.day() === 0 || d.day() === 6);
+    const normDate = formatStandardDate(r.date);
+    const isHoliday = (holidays || []).some(
+      (h) => formatStandardDate(h.date) === normDate,
+    );
+    const isAbsent =
+      r.isMissing ||
+      r.isLeave ||
+      r.leaveCheck === 1 ||
+      r.statusType === "absent";
+
+    const workedMinutes = r.dailyMinutes || 0;
+    const targetMinutes = isWeekend ? 0 : 480;
+
+    const canBeShort =
+      !isWeekend &&
+      !isHoliday &&
+      !isAbsent &&
+      workedMinutes > 0 &&
+      workedMinutes < targetMinutes;
+
+    const canBeDonor =
+      !isWeekend &&
+      !isHoliday &&
+      !isAbsent &&
+      workedMinutes > targetMinutes;
+
+    const neededMinutes = canBeShort ? targetMinutes - workedMinutes : 0;
+    const extraMinutes = canBeDonor ? workedMinutes - targetMinutes : 0;
+
+    return {
+      ...r,
+      _workedMinutes: workedMinutes,
+      _targetMinutes: targetMinutes,
+      _neededMinutes: neededMinutes,
+      _remainingNeeded: neededMinutes,
+      _availableExtra: extraMinutes,
+      _remainingExtra: extraMinutes,
+      filledMinutes: 0,
+      filledDetails: [],
+      lentMinutes: 0,
+      lentDetails: [],
+      isFilled: false,
+      isDonor: false,
+    };
+  });
+
+  const shortDays = list.filter((r) => r._neededMinutes > 0);
+  const donorDays = list.filter((r) => r._availableExtra > 0);
+
+  donorDays.forEach((donor) => {
+    while (donor._remainingExtra > 0) {
+      let recipient = shortDays.find(
+        (s) => s._remainingNeeded > 0 && s._remainingNeeded <= donor._remainingExtra,
+      );
+      if (!recipient) {
+        recipient = shortDays.find((s) => s._remainingNeeded > 0);
+      }
+      if (!recipient) break;
+
+      const transfer = Math.min(donor._remainingExtra, recipient._remainingNeeded);
+      donor._remainingExtra -= transfer;
+      donor.lentMinutes += transfer;
+      donor.isDonor = true;
+
+      const recipientDateObj = parseStandardDate(recipient.date);
+      const recipientFormatted = recipientDateObj.isValid()
+        ? recipientDateObj.format("ddd, D MMM")
+        : recipient.date;
+
+      donor.lentDetails.push({
+        recipientDate: recipient.date,
+        recipientFormatted,
+        minutes: transfer,
+      });
+
+      recipient._remainingNeeded -= transfer;
+      recipient.filledMinutes += transfer;
+      recipient.isFilled = true;
+
+      const donorDateObj = parseStandardDate(donor.date);
+      const donorFormatted = donorDateObj.isValid()
+        ? donorDateObj.format("ddd, D MMM")
+        : donor.date;
+
+      recipient.filledDetails.push({
+        donorDate: donor.date,
+        donorFormatted,
+        minutes: transfer,
+      });
+    }
+  });
+
+  return list.map((r) => {
+    const effectiveMinutes = r._workedMinutes + (r.filledMinutes || 0);
+    const remainingShortMinutes = Math.max(0, 480 - effectiveMinutes);
+    const remainingExtraMinutes = Math.max(0, r._availableExtra - (r.lentMinutes || 0));
+
+    let filledSubtitle = "";
+    if (r.isFilled && r.filledDetails.length > 0) {
+      if (r.filledDetails.length === 1) {
+        const item = r.filledDetails[0];
+        const h = Math.floor(item.minutes / 60);
+        const m = String(item.minutes % 60).padStart(2, "0");
+        filledSubtitle = `Filled ${h}:${m} from ${item.donorFormatted}`;
+      } else {
+        filledSubtitle = `Filled ${r.filledDetails
+          .map((item) => {
+            const h = Math.floor(item.minutes / 60);
+            const m = String(item.minutes % 60).padStart(2, "0");
+            return `${h}:${m} from ${item.donorFormatted}`;
+          })
+          .join(", ")}`;
+      }
+    }
+
+    let lentSubtitle = "";
+    if (r.isDonor && r.lentDetails.length > 0) {
+      if (r.lentDetails.length === 1) {
+        const item = r.lentDetails[0];
+        const h = Math.floor(item.minutes / 60);
+        const m = String(item.minutes % 60).padStart(2, "0");
+        lentSubtitle = `Lent ${h}:${m} to ${item.recipientFormatted}`;
+      } else {
+        lentSubtitle = `Lent ${r.lentDetails
+          .map((item) => {
+            const h = Math.floor(item.minutes / 60);
+            const m = String(item.minutes % 60).padStart(2, "0");
+            return `${h}:${m} to ${item.recipientFormatted}`;
+          })
+          .join(", ")}`;
+      }
+    }
+
+    let newStatusType = r.statusType;
+    if (r.isFilled) {
+      if (effectiveMinutes >= 480) {
+        newStatusType = "full";
+      } else {
+        newStatusType = "short";
+      }
+    }
+
+    return {
+      ...r,
+      effectiveMinutes,
+      remainingShortMinutes,
+      remainingExtraMinutes,
+      filledSubtitle,
+      lentSubtitle,
+      statusType: newStatusType,
+    };
+  });
+};
+
+const calculateAdjustedPresentDays = (records, contextRecords = [], payroll = null) => {
+  const dateMap = new Map();
+
+  (contextRecords || []).forEach((r) => {
+    if (r.date) {
+      const stdDate = formatStandardDate(r.date);
+      dateMap.set(stdDate, { ...r, normalizedDate: stdDate });
+    }
+  });
+
+  (records || []).forEach((r) => {
+    if (r.date) {
+      const stdDate = formatStandardDate(r.date);
+      dateMap.set(stdDate, { ...r, normalizedDate: stdDate });
+    }
+  });
+
+  const allRecords = Array.from(dateMap.values());
+  allRecords.sort((a, b) => {
+    const dA = parseStandardDate(a.date);
+    const dB = parseStandardDate(b.date);
+    if (!dA.isValid()) return 1;
+    if (!dB.isValid()) return -1;
+    return dA.valueOf() - dB.valueOf();
+  });
+
+  const isMonthFullyEarned =
+    payroll &&
+    payroll.daysInMonth > 0 &&
+    Number(payroll.netEarningDays) >= Number(payroll.daysInMonth);
+
+  const shortDaysMap = new Map();
+  const queue = [];
+  let availableSurplusMinutes = 0; // Surplus hours accumulated from previous days (Bank)
+
+  allRecords.forEach((rec) => {
+    const d = parseStandardDate(rec.date);
+    const dateKey = formatStandardDate(rec.date);
+    const key = rec.id || `${rec.employeeId || rec.employee}-${dateKey}`;
+
+    let presentMinutes = 0;
+    if (rec.punchTimes && rec.punchTimes.length > 0) {
+      const { totalHours } = calculateTimes(rec.punchTimes);
+      if (totalHours) {
+        const [h, m] = totalHours.split(":").map(Number);
+        presentMinutes = (h || 0) * 60 + (m || 0);
+      }
+    } else if (rec.hours) {
+      const [h, m] = rec.hours.split(":").map(Number);
+      presentMinutes = (h || 0) * 60 + (m || 0);
+    }
+
+    const isWeekend =
+      rec.isWeekend !== undefined
+        ? rec.isWeekend
+        : d.isValid() && (d.day() === 0 || d.day() === 6);
+    const targetMinutes = isWeekend ? 0 : 8 * 60; // 480 mins
+
+    const isLeave =
+      rec.leaveCheck === 1 ||
+      rec.isLeave ||
+      (!isWeekend && presentMinutes < 180 && !rec.isLeave && rec.presentDays === 0);
+
+    const isShortDay =
+      !isWeekend &&
+      !isLeave &&
+      (rec.presentDays === undefined || rec.presentDays < 1) &&
+      presentMinutes < targetMinutes;
+
+    if (isShortDay) {
+      let neededMinutes = targetMinutes - presentMinutes;
+      let coveredMinutes = 0;
+
+      // 1. First check if earlier banked surplus hours can cover this shortfall!
+      if (availableSurplusMinutes > 0) {
+        const useSurplus = Math.min(availableSurplusMinutes, neededMinutes);
+        coveredMinutes += useSurplus;
+        availableSurplusMinutes -= useSurplus;
+      }
+
+      const isFullyCovered = coveredMinutes >= neededMinutes;
+      const entry = {
+        key,
+        dateKey,
+        neededMinutes,
+        coveredMinutes,
+        isFullyCovered,
+      };
+      shortDaysMap.set(key, entry);
+      shortDaysMap.set(dateKey, entry);
+      shortDaysMap.set(rec.date, entry);
+
+      // If not fully covered by past surplus, queue it so following days can cover it
+      if (!isFullyCovered) {
+        queue.push(entry);
+      }
+    }
+
+    // Extra hours above 8:00
+    let extraMinutes = Math.max(0, presentMinutes - targetMinutes);
+
+    // 2. Use extra hours to cover any earlier shortfalls in the queue (FIFO)
+    while (extraMinutes > 0 && queue.length > 0) {
+      const oldest = queue[0];
+      const remainingNeeded = oldest.neededMinutes - oldest.coveredMinutes;
+
+      if (extraMinutes >= remainingNeeded) {
+        oldest.coveredMinutes += remainingNeeded;
+        extraMinutes -= remainingNeeded;
+        oldest.isFullyCovered = true;
+        queue.shift();
+      } else {
+        oldest.coveredMinutes += extraMinutes;
+        extraMinutes = 0;
+      }
+    }
+
+    // 3. Any extra hours left over become banked surplus for future short days
+    if (extraMinutes > 0) {
+      availableSurplusMinutes += extraMinutes;
+    }
+  });
+
+  return (records || []).map((rec) => {
+    const dateKey = formatStandardDate(rec.date);
+    const key = rec.id || `${rec.employeeId || rec.employee}-${dateKey}`;
+
+    const d = parseStandardDate(rec.date);
+    const isWeekend =
+      rec.isWeekend !== undefined
+        ? rec.isWeekend
+        : d.isValid() && (d.day() === 0 || d.day() === 6);
+
+    const hasAttended =
+      (rec.presentDays !== undefined && rec.presentDays > 0) ||
+      (rec.hours && rec.hours !== "0:00" && rec.hours !== "0:00:00") ||
+      (rec.punchTimes && rec.punchTimes.length > 0);
+
+    const shortDay =
+      shortDaysMap.get(key) ||
+      shortDaysMap.get(dateKey) ||
+      shortDaysMap.get(rec.date);
+
+    let adjustedPresentDays = rec.presentDays ?? 0;
+    if (rec.presentDays === 1) {
+      adjustedPresentDays = 1;
+    } else if (rec.leaveCheck === 1 || rec.isLeave) {
+      adjustedPresentDays = rec.presentDays ?? 0;
+    } else if (isMonthFullyEarned && !isWeekend && hasAttended) {
+      adjustedPresentDays = 1;
+    } else if (shortDay && shortDay.isFullyCovered) {
+      adjustedPresentDays = 1;
+    } else if (
+      rec.isBoosted ||
+      (payroll?.boostedDates || []).includes(dateKey) ||
+      (payroll?.boostedDates || []).includes(rec.date) ||
+      payroll?.dateCredits?.[dateKey] === 1 ||
+      payroll?.dateCredits?.[rec.date] === 1
+    ) {
+      adjustedPresentDays = 1;
+    }
+
+    let remainingShortMinutes = 0;
+    if (adjustedPresentDays === 1 || rec.presentDays === 1 || isMonthFullyEarned) {
+      remainingShortMinutes = 0;
+    } else if (shortDay) {
+      remainingShortMinutes = Math.max(0, shortDay.neededMinutes - shortDay.coveredMinutes);
+    }
+
+    let timeFilledMinutes = 0;
+    if (shortDay) {
+      if (adjustedPresentDays === 1 || isMonthFullyEarned) {
+        timeFilledMinutes = shortDay.neededMinutes;
+      } else {
+        timeFilledMinutes = shortDay.coveredMinutes || 0;
+      }
+    } else if (
+      adjustedPresentDays === 1 &&
+      (rec.presentDays === undefined || rec.presentDays < 1) &&
+      !isWeekend &&
+      !rec.isLeave
+    ) {
+      let pM = 0;
+      if (rec.punchTimes && rec.punchTimes.length > 0) {
+        const { totalHours } = calculateTimes(rec.punchTimes);
+        if (totalHours) {
+          const [h, m] = totalHours.split(":").map(Number);
+          pM = (h || 0) * 60 + (m || 0);
+        }
+      } else if (rec.hours) {
+        const [h, m] = rec.hours.split(":").map(Number);
+        pM = (h || 0) * 60 + (m || 0);
+      }
+      timeFilledMinutes = Math.max(0, 480 - pM);
+    }
+
+    const timeFilledFormatted = formatDuration(timeFilledMinutes / 60);
+
+    const totalRemainingHoursFormatted =
+      adjustedPresentDays === 1 || rec.presentDays === 1
+        ? "0:00:00"
+        : shortDay
+        ? formatDuration(remainingShortMinutes / 60)
+        : rec.totalRemainingHoursFormatted || rec.hoursShortByFormatted || "0:00:00";
+
+    return {
+      ...rec,
+      adjustedPresentDays,
+      timeFilledFormatted,
+      totalRemainingHoursFormatted,
+      totalExtraHoursFormatted: rec.totalExtraHoursFormatted || "0:00:00",
+      totalMonthHoursFormatted: rec.totalMonthHoursFormatted || formatDuration(payroll?.targetHours || 0),
+    };
+  });
+};
+
+const getShortDaysSummary = (records, payroll) => {
+  const shortDays = (records || []).filter(
+    (r) =>
+      !r.isWeekend &&
+      !r.isLeave &&
+      r.leaveCheck !== 1 &&
+      (r.adjustedPresentDays !== undefined
+        ? Number(r.adjustedPresentDays) < 1
+        : Number(r.presentDays) < 1),
+  );
+
+  if (shortDays.length === 0) return null;
+
+  const lastShortDay = shortDays[shortDays.length - 1];
+
+  let totalDeficitMinutes = 0;
+  shortDays.forEach((r) => {
+    let pM = 0;
+    if (r.punchTimes && r.punchTimes.length > 0) {
+      const { totalHours } = calculateTimes(r.punchTimes);
+      if (totalHours) {
+        const [h, m] = totalHours.split(":").map(Number);
+        pM = (h || 0) * 60 + (m || 0);
+      }
+    } else if (r.sortedPunches && r.sortedPunches.length > 0) {
+      const { totalHours } = calculateTimes(r.sortedPunches);
+      if (totalHours) {
+        const [h, m] = totalHours.split(":").map(Number);
+        pM = (h || 0) * 60 + (m || 0);
+      }
+    } else if (r.hours) {
+      const [h, m] = r.hours.split(":").map(Number);
+      pM = (h || 0) * 60 + (m || 0);
+    } else if (r.presentHoursFormatted) {
+      const [h, m] = r.presentHoursFormatted.split(":").map(Number);
+      pM = (h || 0) * 60 + (m || 0);
+    }
+    totalDeficitMinutes += Math.max(0, 480 - pM);
+  });
+
+  const bankMinutes = Math.round((payroll?.creditBank || 0) * 60);
+  const netDeficitMinutes = Math.max(0, totalDeficitMinutes - bankMinutes);
+
+  return {
+    count: shortDays.length,
+    lastShortDay,
+    totalDeficitFormatted: formatDuration(totalDeficitMinutes / 60),
+    netDeficitFormatted: formatDuration(netDeficitMinutes / 60),
+    bankFormatted: formatDuration(bankMinutes / 60),
   };
 };
 
@@ -273,7 +746,11 @@ export default function AdminDashboard() {
   const [editOpen, setEditOpen] = useState(false);
   const [currentRecord, setCurrentRecord] = useState(null);
   const [form] = Form.useForm();
-  const [darkMode, setDarkMode] = useState(false);
+  const [darkMode, setDarkMode] = useState(true);
+  const [selectedEmployeeKey, setSelectedEmployeeKey] = useState(null);
+  const [tableFilter, setTableFilter] = useState("all");
+  const [tableSearch, setTableSearch] = useState("");
+  const [detailedView, setDetailedView] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState(dayjs());
   const [holidays, setHolidays] = useState([]);
   const [holidayModalOpen, setHolidayModalOpen] = useState(false);
@@ -468,10 +945,10 @@ export default function AdminDashboard() {
 
           // Push object structure matching UI expectation
           data[key].push({
-            id: d.id, // Capture Firestore Doc ID for deletion
-            amount: val.amount,
-            timestamp: val.createdAt,
             ...val,
+            id: d.id, // Capture Firestore Doc ID for deletion
+            amount: Number(val.amount) || 0,
+            timestamp: val.createdAt,
           });
         }
       });
@@ -627,8 +1104,14 @@ export default function AdminDashboard() {
 
   const openEdit = (record) => {
     setCurrentRecord(record);
+    const punches =
+      record.punchTimes && record.punchTimes.length > 0
+        ? record.punchTimes.join(", ")
+        : [record.inTime, record.outTime]
+            .filter((t) => t && t !== "-")
+            .join(", ");
     form.setFieldsValue({
-      punchTimes: (record.punchTimes || []).join(", "),
+      punchTimes: punches,
       isLeave: record.isLeave || false,
       leaveType: record.leaveType || "Paid",
     });
@@ -772,11 +1255,7 @@ export default function AdminDashboard() {
   /* ================= INCENTIVE MANAGEMENT ================= */
   const openAddIncentive = (employee) => {
     setSelectedEmpForIncentive(employee);
-    // Pre-fill if exists for selected month
-    const monthStr = selectedMonth.format("YYYY-MM");
-    const key = `${employee.employeeId}_${monthStr}`;
-    const existing = incentives[key] || 0;
-    incentiveForm.setFieldsValue({ amount: existing });
+    incentiveForm.resetFields();
     setIncentiveModalOpen(true);
   };
 
@@ -945,8 +1424,12 @@ export default function AdminDashboard() {
     rawMonthlyRecords.forEach((r) => {
       if (uniqueRecordsMap.has(r.date)) {
         const existing = uniqueRecordsMap.get(r.date);
-        // Prioritize records with explicit Leave status or usage data
-        if (r.isLeave && !existing.isLeave) {
+        // Prioritize records with isEdited, explicit Leave status or usage data
+        if (r.isEdited && !existing.isEdited) {
+          uniqueRecordsMap.set(r.date, r);
+        } else if (existing.isEdited && !r.isEdited) {
+          // Keep existing edited record
+        } else if (r.isLeave && !existing.isLeave) {
           uniqueRecordsMap.set(r.date, r);
         } else if (!existing.isLeave) {
           uniqueRecordsMap.set(r.date, r); // Default to overwrite
@@ -1111,6 +1594,38 @@ export default function AdminDashboard() {
     const targetHours = workingDays * 8;
     const passedTargetHours = passedWorkingDays * 8;
 
+    let totalExtraHours = 0;
+    monthlyRecords.forEach((r) => {
+      let dailyHours = 0;
+      if (r.punchTimes && r.punchTimes.length > 0) {
+        const { totalHours } = calculateTimes(r.punchTimes);
+        if (totalHours) {
+          const [h, m] = totalHours.split(":").map(Number);
+          dailyHours = h + m / 60;
+        }
+      } else if (r.hours) {
+        const [h, m] = r.hours.split(":").map(Number);
+        dailyHours = h + m / 60;
+      }
+      const d = parseStandardDate(r.date);
+      const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
+      const isHoliday = d.isValid() && holidayDates.includes(formatStandardDate(r.date));
+
+      if (isWeekend) {
+        if (r.weekendApproved) {
+          totalExtraHours += dailyHours;
+        }
+      } else if (isHoliday) {
+        totalExtraHours += dailyHours;
+      } else if (!r.isLeave) {
+        if (dailyHours > 8) {
+          totalExtraHours += (dailyHours - 8);
+        }
+      }
+    });
+
+    const totalRemainingHours = Math.max(0, targetHours - eligibleHours);
+
     const leavesCount = monthlyRecords.filter((r) => r.isLeave).length;
     const paidLeavesCount = monthlyRecords.filter(
       (r) => r.isLeave && r.leaveType && r.leaveType.toLowerCase() === "paid",
@@ -1213,10 +1728,11 @@ export default function AdminDashboard() {
         dailyHours = 8;
       }
 
-      const d = dayjs(r.date, ["YYYY-MM-DD", "DD-MM-YYYY"], false);
+      const d = parseStandardDate(r.date);
       const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
+      const dateKey = formatStandardDate(r.date);
       const isHoliday =
-        d.isValid() && holidayDates.includes(d.format("YYYY-MM-DD"));
+        d.isValid() && holidayDates.includes(dateKey);
 
       let earned = 0;
       if (isWeekend || isHoliday) {
@@ -1230,27 +1746,86 @@ export default function AdminDashboard() {
         }
       }
 
-      const creditKey = d.format("YYYY-MM-DD");
-      dateCredits[creditKey] = earned;
+      dateCredits[dateKey] = earned;
 
       if (isWeekend || isHoliday || (dailyHours >= 3 && !r.isLeave)) {
         presentDaysCount += 1;
       }
     });
 
-    // Final "Earned Days" for summary uses the POOLED value for weekdays
+    // Distribute earnedDaysFromPool to boost weekday short days (0.5 -> 1.0) for DISPLAY consistency
+    const totalAssignedWeekdayCredits = Object.entries(dateCredits).reduce((sum, [date, cr]) => {
+      const d = parseStandardDate(date);
+      const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
+      const isHoliday = holidayDates.includes(formatStandardDate(date));
+      return !isWeekend && !isHoliday ? sum + cr : sum;
+    }, 0);
+
+    let creditsToDistribute = earnedDaysFromPool - totalAssignedWeekdayCredits;
+
+    if (creditsToDistribute >= 0.5) {
+      // Find weekday short days with 0.5 credit
+      const shortDaysToBoost = monthlyRecords
+        .filter((r) => {
+          const d = parseStandardDate(r.date);
+          const dateStr = formatStandardDate(r.date);
+          const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
+          const isHoliday = holidayDates.includes(dateStr);
+          return !isWeekend && !isHoliday && !r.isLeave && dateCredits[dateStr] === 0.5;
+        })
+        .map((r) => formatStandardDate(r.date));
+
+      for (const dateKey of shortDaysToBoost) {
+        if (creditsToDistribute >= 0.5) {
+          dateCredits[dateKey] = 1;
+          creditsToDistribute -= 0.5;
+          boostedDates.push(dateKey);
+        }
+      }
+    }
+
+    // Run FIFO shortfall hours adjustment so short days covered by extra hours are boosted in dateCredits
+    const fifoAdjusted = calculateAdjustedPresentDays(
+      monthlyRecords,
+      contextRecordsArg && contextRecordsArg.length > 0
+        ? contextRecordsArg
+        : contextRecords,
+    );
+    fifoAdjusted.forEach((rec) => {
+      const dateKey = formatStandardDate(rec.date);
+      if (
+        rec.adjustedPresentDays === 1 &&
+        dateCredits[dateKey] !== undefined &&
+        dateCredits[dateKey] < 1
+      ) {
+        dateCredits[dateKey] = 1;
+        if (!boostedDates.includes(dateKey)) {
+          boostedDates.push(dateKey);
+        }
+      }
+    });
+
+    // Sum actual credited weekday days
+    const finalWeekdayCredits = Object.entries(dateCredits).reduce((sum, [date, cr]) => {
+      const d = parseStandardDate(date);
+      const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
+      const isHoliday = holidayDates.includes(formatStandardDate(date));
+      return !isWeekend && !isHoliday ? sum + cr : sum;
+    }, 0);
+
+    // Final "Earned Days" for summary uses the max of POOLED value and actual credited days
     // plus any extra days from weekends/holidays (if worked)
     let extraWorkedDays = 0;
     Object.keys(dateCredits).forEach((date) => {
-      const d = dayjs(date);
-      const isWeekend = d.day() === 0 || d.day() === 6;
-      const isHoliday = holidayDates.includes(date);
+      const d = parseStandardDate(date);
+      const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
+      const isHoliday = holidayDates.includes(formatStandardDate(date));
       if ((isWeekend || isHoliday) && dateCredits[date] > 0) {
         extraWorkedDays += dateCredits[date];
       }
     });
 
-    let effectivelyEarnedDays = earnedDaysFromPool + extraWorkedDays;
+    let effectivelyEarnedDays = Math.max(earnedDaysFromPool, finalWeekdayCredits) + extraWorkedDays;
 
     // 4. Calculate for Pay (Includes Bank fractional hours)
     const effectivelyPayableDays = effectivelyEarnedDays + (remainder / 8);
@@ -1498,6 +2073,11 @@ export default function AdminDashboard() {
       grantedHours: adj.grantedHours || 0,
       grantedShortageDates: adj.grantedShortageDates || [],
       hasPenalty: effectivelyEarnedDays < presentDaysCount - 0.01,
+      extraWorkedDays,
+      unworkedWeekendCount,
+      unworkedHolidayCount,
+      paidLeavesCount,
+      sandwichDeduction,
       // Per-date earned credit for table display
       dateCredits,
       presentDaysCount,
@@ -1506,14 +2086,22 @@ export default function AdminDashboard() {
       netEarningDays: effectivelyEarnedDays + unworkedWeekendCount + unworkedHolidayCount + paidLeavesCount - sandwichDeduction,
       daysInMonth: selectedMonth.daysInMonth(),
       creditBank: remainder, // Use pooled remainder as Bank
+      totalExtraHours,
+      totalRemainingHours,
+      totalMonthHours: targetHours,
     };
   };
 
   const handleSaveIncentive = async (values) => {
     if (selectedEmpForIncentive) {
+      const amt = Number(values.amount);
+      if (!amt || isNaN(amt) || amt <= 0) {
+        message.warning("Please enter a valid incentive amount greater than 0");
+        return;
+      }
       await handleAddIncentive(
         selectedEmpForIncentive.employeeId,
-        values.amount,
+        amt,
       );
       setIncentiveModalOpen(false);
       incentiveForm.resetFields();
@@ -1533,7 +2121,8 @@ export default function AdminDashboard() {
 
   // Replaced handleIncentiveChange with handleAddIncentive for Cumulative Logic
   const handleAddIncentive = async (empId, amount) => {
-    if (!amount || amount <= 0) return;
+    const numAmount = Number(amount);
+    if (!numAmount || isNaN(numAmount) || numAmount <= 0) return;
 
     const monthStr = selectedMonth.format("YYYY-MM");
     const key = `${empId}_${monthStr}`;
@@ -1552,13 +2141,13 @@ export default function AdminDashboard() {
         },
       ];
     } else if (Array.isArray(currentVal)) {
-      newIncentives = [...currentVal];
+      newIncentives = currentVal.filter((i) => i && typeof i === "object" && !isNaN(Number(i.amount)));
     }
 
     // Add new incentive
     const newEntry = {
       id: Date.now() + Math.random(),
-      amount: Number(amount),
+      amount: numAmount,
       timestamp: new Date().toISOString(),
     };
     newIncentives.push(newEntry);
@@ -1571,7 +2160,7 @@ export default function AdminDashboard() {
       await addDoc(collection(db, "Incentives"), {
         employeeId: empId,
         month: monthStr,
-        amount: Number(amount),
+        amount: numAmount,
         createdAt: new Date().toISOString(),
         localId: newEntry.id, // Optional: store local ID to help with reconciliation if needed
       });
@@ -2095,7 +2684,7 @@ export default function AdminDashboard() {
     >
       {/* COMPACT STATS ROW */}
       <Row gutter={[16, 16]} align="middle">
-        <Col xs={12} sm={5}>
+        <Col xs={12} sm={4}>
           <Statistic
             title="Net Earned"
             value={payroll.netEarningDays}
@@ -2131,7 +2720,7 @@ export default function AdminDashboard() {
             }}
           />
         </Col>
-        <Col xs={12} sm={4}>
+        <Col xs={12} sm={2}>
           <Statistic
             title="Passed Days"
             value={payroll.passedWorkingDays}
@@ -2139,7 +2728,7 @@ export default function AdminDashboard() {
             valueStyle={{ fontSize: 16, fontWeight: 600, color: "#722ed1" }}
           />
         </Col>
-        <Col xs={12} sm={4}>
+        <Col xs={12} sm={2}>
           <Statistic
             title="Leaves"
             value={Math.max(0, payroll.totalLeaves)}
@@ -2157,7 +2746,7 @@ export default function AdminDashboard() {
             }
           />
         </Col>
-        <Col xs={12} sm={5}>
+        <Col xs={12} sm={3}>
           <Statistic
             title="Present Hours"
             value={payroll.passedEligibleHours.toFixed(2)}
@@ -2169,7 +2758,7 @@ export default function AdminDashboard() {
             valueStyle={{ fontSize: 16, fontWeight: 600, color: "#1890ff" }}
           />
         </Col>
-        <Col xs={12} sm={6}>
+        <Col xs={12} sm={3}>
           <Statistic
             title="Hours Short by"
             value={Math.abs(payroll.passedDifference).toFixed(2)}
@@ -2190,6 +2779,35 @@ export default function AdminDashboard() {
                 h {payroll.passedDifference >= 0 ? "Ahead" : "Behind"}
               </span>
             }
+          />
+        </Col>
+        <Col xs={12} sm={3}>
+          <Statistic
+            title="Total Extra Hours"
+            value={payroll.totalExtraHours ? payroll.totalExtraHours.toFixed(2) : "0.00"}
+            prefix={<PlusOutlined style={{ fontSize: 14 }} />}
+            suffix={<span style={{ fontSize: 12, color: "#888" }}>h</span>}
+            valueStyle={{ fontSize: 16, fontWeight: 600, color: "#52c41a" }}
+          />
+        </Col>
+        <Col xs={12} sm={3}>
+          <Statistic
+            title="Total Remaining Hours"
+            value={payroll.totalRemainingHours ? payroll.totalRemainingHours.toFixed(2) : "0.00"}
+            suffix={<span style={{ fontSize: 12, color: "#888" }}>h</span>}
+            valueStyle={{
+              fontSize: 16,
+              fontWeight: 600,
+              color: (payroll.totalRemainingHours || 0) > 0 ? "#faad14" : "#52c41a",
+            }}
+          />
+        </Col>
+        <Col xs={12} sm={4}>
+          <Statistic
+            title="Total Month Hours"
+            value={payroll.targetHours ? payroll.targetHours.toFixed(2) : "0.00"}
+            suffix={<span style={{ fontSize: 12, color: "#888" }}>h</span>}
+            valueStyle={{ fontSize: 16, fontWeight: 600, color: "#1890ff" }}
           />
         </Col>
         {showSalary && (
@@ -2281,11 +2899,7 @@ export default function AdminDashboard() {
   };
 
   const getDayOfWeek = (dateStr) => {
-    const d = dayjs(
-      dateStr,
-      ["YYYY-MM-DD", "DD-MM-YYYY", "MM/DD/YYYY", "DD/MM/YYYY", "YYYY/MM/DD"],
-      false,
-    );
+    const d = parseStandardDate(dateStr);
     return d.isValid() ? d.format("dddd, MMMM DD, YYYY") : dateStr;
   };
 
@@ -2391,11 +3005,100 @@ export default function AdminDashboard() {
         align: "center",
       },
       {
+        title: "Total Extra Hours",
+        dataIndex: "totalExtraHoursFormatted",
+        width: 130,
+        align: "center",
+        render: (t) => (
+          <span style={{ color: t && t !== "0:00:00" ? "#52c41a" : "inherit" }}>
+            {t || "0:00:00"}
+          </span>
+        ),
+      },
+      {
+        title: "Time Filled",
+        dataIndex: "timeFilledFormatted",
+        width: 120,
+        align: "center",
+        render: (t, r) => {
+          if (t && t !== "0:00:00") {
+            return (
+              <Tooltip title={`Filled ${t} from extra hours to make full day`}>
+                <Tag color="green" style={{ margin: 0, fontWeight: 600 }}>
+                  +{t}
+                </Tag>
+              </Tooltip>
+            );
+          }
+          if (
+            r.hoursShortByFormatted &&
+            r.hoursShortByFormatted !== "0:00:00" &&
+            r.adjustedPresentDays < 1
+          ) {
+            return (
+              <Tooltip title={`Needs ${r.totalRemainingHoursFormatted || r.hoursShortByFormatted} to make full day`}>
+                <span style={{ color: "#faad14", fontSize: 11 }}>
+                  {r.totalRemainingHoursFormatted || r.hoursShortByFormatted} needed
+                </span>
+              </Tooltip>
+            );
+          }
+          return <span style={{ color: "#bbb" }}>-</span>;
+        },
+      },
+      {
+        title: "Total Remaining Hours",
+        dataIndex: "totalRemainingHoursFormatted",
+        width: 130,
+        align: "center",
+        render: (t) => (
+          <span style={{ color: t && t !== "0:00:00" ? "#faad14" : "inherit" }}>
+            {t || "0:00:00"}
+          </span>
+        ),
+      },
+      {
         title: "Present Days",
         dataIndex: "presentDays",
         width: 100,
         align: "center",
         render: (v) => <span style={{ color: v ? "green" : "red" }}>{v}</span>,
+      },
+      {
+        title: "Adjusted Present Days",
+        dataIndex: "adjustedPresentDays",
+        width: 150,
+        align: "center",
+        render: (v, r) => {
+          if (
+            v === 1 &&
+            r.presentDays < 1 &&
+            r.timeFilledFormatted &&
+            r.timeFilledFormatted !== "0:00:00"
+          ) {
+            return (
+              <Tooltip title={`Full Day (${r.timeFilledFormatted} filled from extra hours)`}>
+                <span style={{ color: "green", fontWeight: 600 }}>1</span>
+                <Tag
+                  color="green"
+                  style={{
+                    marginLeft: 6,
+                    fontSize: 10,
+                    padding: "0 4px",
+                    lineHeight: "16px",
+                  }}
+                >
+                  +{r.timeFilledFormatted}
+                </Tag>
+              </Tooltip>
+            );
+          }
+          return (
+            <span style={{ color: v ? "green" : "red", fontWeight: v ? 600 : "normal" }}>
+              {v}
+            </span>
+          );
+        },
       },
       {
         title: "Leave check",
@@ -2421,6 +3124,23 @@ export default function AdminDashboard() {
         dataIndex: "paidHolidays",
         width: 100,
         align: "center",
+      },
+      {
+        title: "Status",
+        dataIndex: "status",
+        key: "status",
+        width: 100,
+        align: "center",
+        render: (_, r) => {
+          if (r.isEdited) {
+            return (
+              <Tag color="purple" style={{ margin: 0 }}>
+                Edited
+              </Tag>
+            );
+          }
+          return null;
+        },
       },
       {
         title: "Action",
@@ -2509,22 +3229,34 @@ export default function AdminDashboard() {
       isMissing: true,
     }));
 
-    let combinedRecords = [...emp.records, ...missing];
+    // Deduplicate emp.records by date, prioritizing edited records
+    const uniqueEmpRecordsMap = new Map();
+    emp.records.forEach((r) => {
+      if (uniqueEmpRecordsMap.has(r.date)) {
+        const existing = uniqueEmpRecordsMap.get(r.date);
+        if (r.isEdited && !existing.isEdited) {
+          uniqueEmpRecordsMap.set(r.date, r);
+        } else if (existing.isEdited && !r.isEdited) {
+          // Keep existing edited record
+        } else if (r.isLeave && !existing.isLeave) {
+          uniqueEmpRecordsMap.set(r.date, r);
+        } else {
+          uniqueEmpRecordsMap.set(r.date, r);
+        }
+      } else {
+        uniqueEmpRecordsMap.set(r.date, r);
+      }
+    });
+    const uniqueEmpRecords = Array.from(uniqueEmpRecordsMap.values());
+
+    let combinedRecords = [...uniqueEmpRecords, ...missing];
 
     // Sort Descending -> User asked for Table View generally sorted, but EmployeeDashboard was sorted Ascending (Chronological).
     // Admin usually wants to see list... but Chronological is better for specific Employee View.
     // Let's sort ASCENDING for the detailed table view of an employee
     combinedRecords.sort((a, b) => {
-      const dateA = dayjs(
-        a.date,
-        ["YYYY-MM-DD", "DD-MM-YYYY", "MM/DD/YYYY", "DD/MM/YYYY", "YYYY/MM/DD"],
-        false,
-      );
-      const dateB = dayjs(
-        b.date,
-        ["YYYY-MM-DD", "DD-MM-YYYY", "MM/DD/YYYY", "DD/MM/YYYY", "YYYY/MM/DD"],
-        false,
-      );
+      const dateA = parseStandardDate(a.date);
+      const dateB = parseStandardDate(b.date);
       if (!dateA.isValid()) return 1;
       if (!dateB.isValid()) return -1;
       return dateA.valueOf() - dateB.valueOf();
@@ -2532,14 +3264,13 @@ export default function AdminDashboard() {
 
     // Process for Table display (add helper fields)
     combinedRecords = combinedRecords.map((r) => {
-      const d = dayjs(
-        r.date,
-        ["YYYY-MM-DD", "DD-MM-YYYY", "MM/DD/YYYY", "DD/MM/YYYY", "YYYY/MM/DD"],
-        false,
-      );
+      const d = parseStandardDate(r.date);
       const dayOfWeekIndex = d.day();
       const isWeekend = dayOfWeekIndex === 0 || dayOfWeekIndex === 6;
-      const isGranted = (payroll.grantedShortageDates || []).includes(r.date);
+      const normalizedDate = formatStandardDate(r.date);
+      const isGranted =
+        (payroll.grantedShortageDates || []).includes(r.date) ||
+        (payroll.grantedShortageDates || []).includes(normalizedDate);
 
       // Punches
       const sortedPunches = (r.punchTimes || []).sort();
@@ -2560,13 +3291,15 @@ export default function AdminDashboard() {
       const targetHours = isWeekend ? 0 : 8;
       const shortfall = targetHours - dailyHours;
       const hoursShortBy = shortfall > 0 ? shortfall : 0;
+      const extraHours = dailyHours > targetHours ? dailyHours - targetHours : 0;
 
       // Present Days: Based on actual credit (0.5 or 1.0)
-      const normalizedDate = dayjs(r.date).format("YYYY-MM-DD");
-      // use precomputed credits which already account for bank adjustments
-      const earnedCredit = payroll.dateCredits?.[normalizedDate] || 0;
+      const earnedCredit =
+        payroll.dateCredits?.[normalizedDate] ??
+        (payroll.dateCredits?.[r.date] ||
+          (dailyHours >= 8 - 15 / 60 ? 1 : dailyHours >= 3 ? 0.5 : 0));
       const isHolidayDate = holidays.some(
-        (h) => dayjs(h.date).format("YYYY-MM-DD") === normalizedDate,
+        (h) => formatStandardDate(h.date) === normalizedDate,
       );
 
       // Leave Check: Explicit Leave OR Low Hours (< 3) on a Weekday
@@ -2576,22 +3309,85 @@ export default function AdminDashboard() {
         isLowHoursLeave = true;
       }
 
+      let dailyMinutes = Math.round(dailyHours * 60);
+      const isAbsent = r.isMissing || r.isLeave || isLowHoursLeave;
+      const extraMinutesCalculated = Math.max(0, dailyMinutes - (targetHours * 60));
+      const shortfallMinutesCalculated = isAbsent || isWeekend ? 0 : Math.max(0, (targetHours * 60) - dailyMinutes);
+
+      let statusType = "full";
+      if (isAbsent) {
+        statusType = "absent";
+      } else if (dailyMinutes > 0 && dailyMinutes < 210) {
+        statusType = "low";
+      } else if (dailyMinutes > 480) {
+        statusType = "extra";
+      } else if (dailyMinutes < 480) {
+        statusType = "short";
+      } else {
+        statusType = "full";
+      }
+
       return {
         ...r,
         fullDate: getDayOfWeek(r.date),
         sortedPunches,
+        dailyMinutes,
+        shortfallMinutes: shortfallMinutesCalculated,
+        extraMinutes: extraMinutesCalculated,
+        statusType,
         targetHoursFormatted: isWeekend ? "0:00:00" : "8:00:00",
         presentHoursFormatted: formatDuration(dailyHours),
         hoursShortByFormatted: formatDuration(hoursShortBy),
+        totalExtraHoursFormatted: formatDuration(extraHours),
+        timeFilledFormatted: "0:00:00",
+        totalRemainingHoursFormatted: formatDuration(hoursShortBy),
+        totalMonthHoursFormatted: formatDuration(payroll.targetHours || 0),
         presentDays: earnedCredit,
         leaveCheck: r.isLeave || isLowHoursLeave ? 1 : 0,
         daySwapOff: 0,
         weekendCheck: isWeekend ? 1 : 0,
         paidHolidays: 0,
         isGranted,
-        isBoosted: (payroll.boostedDates || []).includes(normalizedDate),
+        isBoosted:
+          (payroll.boostedDates || []).includes(normalizedDate) ||
+          (payroll.boostedDates || []).includes(r.date),
       };
     });
+
+    combinedRecords = calculateAdjustedPresentDays(combinedRecords, empContext, payroll);
+    combinedRecords = calculateFilledHoursLedger(combinedRecords, holidays);
+
+    // Synchronize Net Earned with actual Adjusted Present Days from the table
+    const totalAdjustedWeekdayDays = combinedRecords.reduce((sum, r) => {
+      const d = parseStandardDate(r.date);
+      const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
+      const isHoliday = holidays.some(
+        (h) => formatStandardDate(h.date) === formatStandardDate(r.date),
+      );
+      if (!isWeekend && !isHoliday && !r.isLeave && r.leaveCheck !== 1) {
+        return sum + (Number(r.adjustedPresentDays) || 0);
+      }
+      return sum;
+    }, 0);
+
+    const actualNetEarned = Math.min(
+      payroll.daysInMonth,
+      totalAdjustedWeekdayDays +
+        (payroll.extraWorkedDays || 0) +
+        payroll.unworkedWeekendCount +
+        payroll.unworkedHolidayCount +
+        payroll.paidLeavesCount -
+        payroll.sandwichDeduction,
+    );
+
+    if (actualNetEarned !== payroll.netEarningDays) {
+      payroll.netEarningDays = actualNetEarned;
+      const dailyRate = payroll.monthlySalary / payroll.daysInMonth;
+      payroll.payableSalary = Math.max(
+        0,
+        actualNetEarned * dailyRate + (payroll.incentiveAmount || 0),
+      );
+    }
 
     const maxPunches = Math.max(
       0,
@@ -2599,10 +3395,16 @@ export default function AdminDashboard() {
     );
     const maxPairs = Math.max(3, Math.ceil(maxPunches / 2));
     const dynamicColumns = generateColumns(maxPairs, payroll, emp);
+    const shortDaysSummary = getShortDaysSummary(combinedRecords, payroll);
 
     return {
       key: key,
       label: emp.employeeName || emp.employee || emp.employeeId,
+      emp,
+      payroll,
+      combinedRecords,
+      shortDaysSummary,
+      dynamicColumns,
       children: (
         <>
           {/* Incentive Section for Table View */}
@@ -2645,18 +3447,7 @@ export default function AdminDashboard() {
                   size="small"
                   type="dashed"
                   icon={<PlusOutlined />}
-                  onClick={() => {
-                    // Simple prompt for now, or use the modal I can resurrect
-                    // Resorting to a simple prompt to avoid complex state management in this file for now if possible,
-                    // OR use the existing Modal logic but tweaked.
-                    // Let's use a specialized small inline form or reuse the modal.
-                    // I'll reuse the modal approach for cleaner UX.
-                    setSelectedEmpForIncentive({
-                      employeeId: emp.employeeId,
-                      employeeName: emp.employeeName,
-                    });
-                    setIncentiveModalOpen(true);
-                  }}
+                  onClick={() => openAddIncentive(emp)}
                 >
                   Add
                 </Button>
@@ -2691,6 +3482,75 @@ export default function AdminDashboard() {
           </div>
 
           {renderPayrollStats(payroll, darkMode, emp)}
+
+          {shortDaysSummary && (
+            <Alert
+              style={{ marginBottom: 16 }}
+              type="warning"
+              showIcon
+              message={
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <span>
+                      <strong>Last Day with Low Hours:</strong>{" "}
+                      <span style={{ color: "#d46b08", fontWeight: 600 }}>
+                        {shortDaysSummary.lastShortDay.fullDate ||
+                          shortDaysSummary.lastShortDay.date}
+                      </span>{" "}
+                      (Worked:{" "}
+                      <strong>
+                        {shortDaysSummary.lastShortDay.presentHoursFormatted ||
+                          "0:00:00"}
+                      </strong>{" "}
+                      / 8:00:00 — Short by:{" "}
+                      <strong>
+                        {shortDaysSummary.lastShortDay.hoursShortByFormatted ||
+                          "0:00:00"}
+                      </strong>
+                      {shortDaysSummary.count > 1
+                        ? ` — 1 of ${shortDaysSummary.count} low-hour days`
+                        : ""}
+                      )
+                    </span>
+                    <span style={{ margin: "0 8px" }}>•</span>
+                    <span>
+                      <strong>To make all present days Full (1.0):</strong> Add{" "}
+                      <Tag color="orange" style={{ margin: "0 4px", fontWeight: 700 }}>
+                        {shortDaysSummary.netDeficitFormatted !==
+                        shortDaysSummary.totalDeficitFormatted
+                          ? `${shortDaysSummary.netDeficitFormatted} (with Bank)`
+                          : shortDaysSummary.totalDeficitFormatted}
+                      </Tag>
+                      {shortDaysSummary.netDeficitFormatted !==
+                        shortDaysSummary.totalDeficitFormatted && (
+                        <span style={{ fontSize: 12, color: "#888" }}>
+                          (Total shortfall: {shortDaysSummary.totalDeficitFormatted}, Bank covers:{" "}
+                          {shortDaysSummary.bankFormatted})
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<EditOutlined />}
+                    onClick={() => openEdit(shortDaysSummary.lastShortDay)}
+                  >
+                    Edit {shortDaysSummary.lastShortDay.date}
+                  </Button>
+                </div>
+              }
+            />
+          )}
+
           <Table
             columns={dynamicColumns}
             dataSource={combinedRecords}
@@ -2698,10 +3558,12 @@ export default function AdminDashboard() {
               rec.id || `${rec.employeeId || rec.employee}-${rec.date}`
             }
             bordered
-            scroll={{ x: 1500 }}
+            scroll={{ x: 2270 }}
             sticky
             pagination={{ pageSize: 31, showSizeChanger: true }}
             rowClassName={(record) => {
+              if (record.isEdited)
+                return darkMode ? "dark-edited-row" : "edited-row";
               if (record.isMissing)
                 return darkMode ? "dark-missing-row" : "light-missing-row";
               let dailyHours = 0;
@@ -2722,9 +3584,9 @@ export default function AdminDashboard() {
               );
               const isWeekend = d.isValid() && (d.day() === 0 || d.day() === 6);
 
-              if (isWeekend) return "weekend-row"; // We need to add styles for these or use style prop
+              if (isWeekend) return darkMode ? "dark-weekend-row" : "weekend-row";
               if (record.isBoosted) return ""; // Boosted rows look normal
-              if (dailyHours < 3) return "low-hours-row";
+              if (dailyHours < 3) return darkMode ? "dark-low-hours-row" : "low-hours-row";
               return "";
             }}
             onRow={(record) => {
@@ -2768,14 +3630,429 @@ export default function AdminDashboard() {
     };
   });
 
+  const themeColors = {
+    bgApp: darkMode ? "#0b1320" : "#f8fafc",
+    bgCard: darkMode ? "#131e32" : "#ffffff",
+    cardShadow: darkMode
+      ? "none"
+      : "0 1px 3px rgba(0,0,0,0.06), 0 1px 2px rgba(0,0,0,0.04)",
+    border: darkMode ? "#1e293b" : "#e2e8f0",
+    borderLight: darkMode ? "#27354f" : "#cbd5e1",
+    textPrimary: darkMode ? "#ffffff" : "#0f172a",
+    textSecondary: darkMode ? "#94a3b8" : "#64748b",
+    textMuted: darkMode ? "#64748b" : "#94a3b8",
+    headerBg: darkMode ? "#0b1320" : "#ffffff",
+    headerBorder: darkMode ? "1px solid #1a273f" : "1px solid #e2e8f0",
+    headerTitle: darkMode ? "#ffffff" : "#0f172a",
+    tableHeaderBg: darkMode ? "#0f1a2d" : "#f1f5f9",
+    tableHoverBg: darkMode ? "#152238" : "#f8fafc",
+    tableRowBorder: darkMode ? "#162238" : "#f1f5f9",
+    activePillBg: darkMode ? "#ffffff" : "#2563eb",
+    activePillText: darkMode ? "#0b1320" : "#ffffff",
+    inactivePillBg: darkMode ? "#131e32" : "#ffffff",
+    inactivePillText: darkMode ? "#94a3b8" : "#475569",
+    inactivePillBorder: darkMode ? "1px solid #27354f" : "1px solid #e2e8f0",
+    progressBarTrack: darkMode ? "#27354f" : "#e2e8f0",
+    searchBg: darkMode ? "#131e32" : "#ffffff",
+    searchBorder: darkMode ? "#27354f" : "#cbd5e1",
+    searchText: darkMode ? "#ffffff" : "#0f172a",
+    bannerBg: darkMode ? "#24180c" : "#fffbeb",
+    bannerBorder: darkMode ? "1px solid #78350f" : "1px solid #fde68a",
+    bannerTitle: darkMode ? "#fbbf24" : "#b45309",
+    bannerText: darkMode ? "#fef3c7" : "#92400e",
+    dateColor: darkMode ? "#f1f5f9" : "#0f172a",
+    btnBg: darkMode ? "#131e32" : "#ffffff",
+    btnBorder: darkMode ? "1px solid #27354f" : "1px solid #e2e8f0",
+    btnText: darkMode ? "#cbd5e1" : "#334155",
+  };
+
+  const cleanColumns = [
+    {
+      title: "Date",
+      dataIndex: "date",
+      key: "date",
+      width: 230,
+      render: (d, r) => {
+        const dayObj = parseStandardDate(d);
+        const formatted = dayObj.isValid()
+          ? dayObj.format("ddd, D MMM YYYY")
+          : d;
+        let indicatorColor = "#2dd4bf"; // teal
+        if (r.isFilled) indicatorColor = "#a855f7"; // purple for filled
+        else if (r.statusType === "short") indicatorColor = "#f59e0b";
+        else if (r.statusType === "absent" || r.statusType === "low")
+          indicatorColor = "#ef4444";
+
+        return (
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+            <div
+              style={{
+                width: 3,
+                height: r.filledSubtitle || r.lentSubtitle ? 32 : 20,
+                background: indicatorColor,
+                borderRadius: 2,
+                marginTop: 2,
+                flexShrink: 0,
+              }}
+            />
+            <div>
+              <span
+                style={{
+                  color: themeColors.dateColor,
+                  fontWeight: 500,
+                  fontSize: 13,
+                }}
+              >
+                {formatted}
+              </span>
+              {r.isFilled && r.filledSubtitle && (
+                <div
+                  style={{
+                    fontSize: 11,
+                    color: darkMode ? "#c084fc" : "#7e22ce",
+                    fontWeight: 400,
+                    marginTop: 2,
+                  }}
+                >
+                  {r.filledSubtitle}
+                </div>
+              )}
+              {r.isDonor && r.lentSubtitle && (
+                <div
+                  style={{
+                    fontSize: 11,
+                    color: themeColors.textMuted,
+                    fontWeight: 400,
+                    marginTop: 2,
+                  }}
+                >
+                  {r.lentSubtitle}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
+      title: "Status",
+      key: "status",
+      width: 210,
+      render: (_, r) => {
+        let bg = darkMode ? "rgba(45, 212, 191, 0.15)" : "#ecfdf5";
+        let color = darkMode ? "#2dd4bf" : "#059669";
+        let border = darkMode ? "rgba(45, 212, 191, 0.3)" : "#a7f3d0";
+        let label = "Full day";
+
+        if (r.statusType === "short") {
+          bg = darkMode ? "rgba(245, 158, 11, 0.15)" : "#fffbeb";
+          color = darkMode ? "#f59e0b" : "#d97706";
+          border = darkMode ? "rgba(245, 158, 11, 0.3)" : "#fde68a";
+          label = "Short";
+        } else if (r.statusType === "extra") {
+          bg = darkMode ? "rgba(56, 189, 248, 0.15)" : "#f0f9ff";
+          color = darkMode ? "#38bdf8" : "#0284c7";
+          border = darkMode ? "rgba(56, 189, 248, 0.3)" : "#bae6fd";
+          label = "Extra time";
+        } else if (r.statusType === "absent") {
+          bg = darkMode ? "rgba(239, 68, 68, 0.15)" : "#fef2f2";
+          color = darkMode ? "#ef4444" : "#dc2626";
+          border = darkMode ? "rgba(239, 68, 68, 0.3)" : "#fecaca";
+          label = "Leave";
+        } else if (r.statusType === "low") {
+          bg = darkMode ? "rgba(239, 68, 68, 0.15)" : "#fef2f2";
+          color = darkMode ? "#ef4444" : "#dc2626";
+          border = darkMode ? "rgba(239, 68, 68, 0.3)" : "#fecaca";
+          label = "Low hours";
+        }
+
+        const filledH = Math.floor((r.filledMinutes || 0) / 60);
+        const filledM = String((r.filledMinutes || 0) % 60).padStart(2, "0");
+        const lentH = Math.floor((r.lentMinutes || 0) / 60);
+        const lentM = String((r.lentMinutes || 0) % 60).padStart(2, "0");
+
+        return (
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <span
+              style={{
+                background: bg,
+                color: color,
+                border: `1px solid ${border}`,
+                borderRadius: 16,
+                padding: "2px 12px",
+                fontSize: 12,
+                fontWeight: 500,
+              }}
+            >
+              {label}
+            </span>
+            {r.isFilled && r.filledMinutes > 0 && (
+              <span
+                style={{
+                  background: darkMode
+                    ? "rgba(168, 85, 247, 0.18)"
+                    : "#f3e8ff",
+                  color: darkMode ? "#c084fc" : "#7e22ce",
+                  border: darkMode
+                    ? "1px solid rgba(168, 85, 247, 0.35)"
+                    : "1px solid #d8b4fe",
+                  borderRadius: 16,
+                  padding: "2px 10px",
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                Filled +{`${filledH}:${filledM}`}
+              </span>
+            )}
+            {r.isDonor && r.lentMinutes > 0 && (
+              <span
+                style={{
+                  background: darkMode
+                    ? "rgba(45, 212, 191, 0.15)"
+                    : "#ecfdf5",
+                  color: darkMode ? "#2dd4bf" : "#059669",
+                  border: darkMode
+                    ? "1px solid rgba(45, 212, 191, 0.3)"
+                    : "1px solid #a7f3d0",
+                  borderRadius: 16,
+                  padding: "2px 10px",
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                Lent {`${lentH}:${lentM}`}
+              </span>
+            )}
+            {r.isEdited && (
+              <span
+                style={{
+                  background: darkMode
+                    ? "rgba(168, 85, 247, 0.15)"
+                    : "#f3e8ff",
+                  color: darkMode ? "#c084fc" : "#7e22ce",
+                  border: darkMode
+                    ? "1px solid rgba(168, 85, 247, 0.3)"
+                    : "1px solid #d8b4fe",
+                  borderRadius: 16,
+                  padding: "2px 8px",
+                  fontSize: 11,
+                  fontWeight: 500,
+                }}
+              >
+                Edited
+              </span>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: "Present hours",
+      key: "presentHours",
+      width: 200,
+      render: (_, r) => {
+        const displayMins = r.isFilled
+          ? (r.effectiveMinutes || r.dailyMinutes || 0)
+          : (r.dailyMinutes || 0);
+        const h = Math.floor(displayMins / 60);
+        const m = String(displayMins % 60).padStart(2, "0");
+        const timeStr = `${h}:${m}`;
+
+        let barColor = darkMode ? "#2dd4bf" : "#059669";
+        if (r.isFilled)
+          barColor = darkMode ? "#c084fc" : "#9333ea"; // Purple for filled
+        else if (r.statusType === "short")
+          barColor = darkMode ? "#f59e0b" : "#d97706";
+        else if (r.statusType === "extra")
+          barColor = darkMode ? "#38bdf8" : "#0284c7";
+        else if (r.statusType === "absent" || r.statusType === "low")
+          barColor = "#ef4444";
+
+        const workedH = Math.floor((r.dailyMinutes || 0) / 60);
+        const workedM = String((r.dailyMinutes || 0) % 60).padStart(2, "0");
+
+        return (
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <div
+                style={{
+                  width: 60,
+                  height: 4,
+                  background: themeColors.progressBarTrack,
+                  borderRadius: 2,
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    width: `${Math.min(100, (displayMins / 480) * 100)}%`,
+                    height: "100%",
+                    background: barColor,
+                  }}
+                />
+              </div>
+              <span
+                style={{
+                  color: themeColors.textPrimary,
+                  fontWeight: 600,
+                  fontSize: 13,
+                }}
+              >
+                {timeStr}
+              </span>
+            </div>
+            {r.isFilled && (
+              <div
+                style={{
+                  fontSize: 11,
+                  color: themeColors.textMuted,
+                  marginTop: 3,
+                  paddingLeft: 72,
+                }}
+              >
+                {`${workedH}:${workedM} worked`}
+              </div>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: "Short by",
+      key: "shortBy",
+      width: 140,
+      render: (_, r) => {
+        const shortMins = r.isFilled
+          ? (r.remainingShortMinutes ?? 0)
+          : (r.shortfallMinutes || 0);
+        if (shortMins <= 0)
+          return <span style={{ color: themeColors.textMuted }}>—</span>;
+        const h = Math.floor(shortMins / 60);
+        const m = String(shortMins % 60).padStart(2, "0");
+        return (
+          <span style={{ color: "#ef4444", fontWeight: 500 }}>
+            {`${h}:${m}`}
+          </span>
+        );
+      },
+    },
+    {
+      title: "Extra",
+      key: "extra",
+      width: 140,
+      render: (_, r) => {
+        const extraMins = r.isDonor
+          ? (r.remainingExtraMinutes ?? r.extraMinutes ?? 0)
+          : (r.extraMinutes || 0);
+        if (extraMins <= 0)
+          return <span style={{ color: themeColors.textMuted }}>—</span>;
+        const h = Math.floor(extraMins / 60);
+        const m = String(extraMins % 60).padStart(2, "0");
+        return (
+          <span
+            style={{
+              color: darkMode ? "#2dd4bf" : "#059669",
+              fontWeight: 500,
+            }}
+          >
+            {`+${h}:${m}`}
+          </span>
+        );
+      },
+    },
+    {
+      title: "",
+      key: "action",
+      width: 90,
+      align: "right",
+      render: (_, r) => (
+        <Button
+          type="link"
+          size="small"
+          icon={<EditOutlined style={{ fontSize: 12 }} />}
+          onClick={() => openEdit(r)}
+          style={{ color: "#2563eb", padding: 0 }}
+        >
+          Edit
+        </Button>
+      ),
+    },
+  ];
+
+  const activeItem =
+    tabItems.find((i) => i.key === selectedEmployeeKey) || tabItems[0] || null;
+
+  const activeRecords = activeItem ? activeItem.combinedRecords : [];
+
+  const activeCounts = React.useMemo(() => {
+    const counts = {
+      all: 0,
+      short: 0,
+      low: 0,
+      absent: 0,
+      extra: 0,
+      full: 0,
+      filled: 0,
+    };
+    (activeRecords || []).forEach((r) => {
+      counts.all++;
+      if (r.isFilled) counts.filled++;
+      if (r.statusType === "absent") counts.absent++;
+      else if (r.statusType === "low") counts.low++;
+      else if (r.statusType === "short") counts.short++;
+      else if (r.statusType === "extra") counts.extra++;
+      else if (r.statusType === "full") counts.full++;
+    });
+    return counts;
+  }, [activeRecords]);
+
+  const displayedRecords = React.useMemo(() => {
+    let list = activeRecords || [];
+    if (tableFilter !== "all") {
+      if (tableFilter === "filled") {
+        list = list.filter((r) => r.isFilled);
+      } else {
+        list = list.filter((r) => r.statusType === tableFilter);
+      }
+    }
+    if (tableSearch && tableSearch.trim()) {
+      const q = tableSearch.toLowerCase().trim();
+      list = list.filter(
+        (r) =>
+          (r.date && r.date.toLowerCase().includes(q)) ||
+          (r.fullDate && r.fullDate.toLowerCase().includes(q)),
+      );
+    }
+    return list;
+  }, [activeRecords, tableFilter, tableSearch]);
+
   return (
     <ConfigProvider
-      theme={{ algorithm: darkMode ? darkAlgorithm : defaultAlgorithm }}
+      theme={{
+        algorithm: darkMode ? darkAlgorithm : defaultAlgorithm,
+        token: {
+          colorPrimary: "#3b82f6",
+          colorBgBase: darkMode ? "#0b1320" : "#ffffff",
+          colorBgContainer: darkMode ? "#131e32" : "#ffffff",
+          colorBorder: darkMode ? "#27354f" : "#d9d9d9",
+          colorText: darkMode ? "#f8fafc" : "#0f172a",
+          colorTextSecondary: darkMode ? "#94a3b8" : "#64748b",
+          borderRadius: 8,
+        },
+      }}
     >
-      <Layout style={{ minHeight: "100vh" }}>
+      <Layout
+        style={{
+          minHeight: "100vh",
+          background: themeColors.bgApp,
+        }}
+        className={darkMode ? "dark-modern-app" : "light-modern-app"}
+      >
         <Header
           style={{
-            background: "#001529",
+            background: themeColors.headerBg,
+            borderBottom: themeColors.headerBorder,
             padding: "0 24px",
             height: "auto",
             minHeight: 64,
@@ -2784,10 +4061,20 @@ export default function AdminDashboard() {
           <Row
             justify="space-between"
             align="middle"
-            style={{ height: "100%", padding: "8px 0" }}
+            style={{ height: "100%", padding: "12px 0" }}
           >
             <Col>
-              <h2 style={{ color: "white", margin: 0 }}>Admin Dashboard</h2>
+              <h2
+                style={{
+                  color: themeColors.headerTitle,
+                  margin: 0,
+                  fontWeight: 700,
+                  fontSize: 20,
+                  letterSpacing: "-0.02em",
+                }}
+              >
+                Admin dashboard
+              </h2>
             </Col>
             <Col>
               <div
@@ -2798,40 +4085,89 @@ export default function AdminDashboard() {
                   flexWrap: "wrap",
                 }}
               >
-                <Button icon={<ReloadOutlined />} onClick={fetchData}>
+                <div
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    background: darkMode ? "rgba(255,255,255,0.05)" : "#f1f5f9",
+                    padding: "4px 10px",
+                    borderRadius: 20,
+                    border: `1px solid ${themeColors.borderLight}`,
+                  }}
+                >
+                  <BulbOutlined style={{ color: darkMode ? "#fbbf24" : "#f59e0b", fontSize: 15 }} />
+                  <Switch
+                    checked={darkMode}
+                    onChange={setDarkMode}
+                    checkedChildren="Dark"
+                    unCheckedChildren="Light"
+                  />
+                </div>
+                <Button
+                  onClick={fetchData}
+                  style={{
+                    background: themeColors.btnBg,
+                    border: themeColors.btnBorder,
+                    color: themeColors.btnText,
+                    borderRadius: 8,
+                    fontSize: 13,
+                    fontWeight: 500,
+                  }}
+                >
                   Refresh
                 </Button>
                 <Button
-                  icon={<MessageOutlined />}
                   onClick={() => setChatOpen(true)}
+                  style={{
+                    background: themeColors.btnBg,
+                    border: themeColors.btnBorder,
+                    color: themeColors.btnText,
+                    borderRadius: 8,
+                    fontSize: 13,
+                    fontWeight: 500,
+                  }}
                 >
                   Chat
                 </Button>
-                <Button icon={<LogoutOutlined />} onClick={handleLogout}>
-                  Logout
+                <Button
+                  onClick={handleLogout}
+                  style={{
+                    background: themeColors.btnBg,
+                    border: themeColors.btnBorder,
+                    color: themeColors.btnText,
+                    borderRadius: 8,
+                    fontSize: 13,
+                    fontWeight: 500,
+                  }}
+                >
+                  Log out
                 </Button>
-                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                  <BulbOutlined style={{ color: "#fff" }} />
-                  <Switch checked={darkMode} onChange={setDarkMode} />
-                </div>
               </div>
             </Col>
           </Row>
         </Header>
         <Content
           style={{
-            padding: screens.xs ? 8 : 24,
-            background: darkMode ? "#141414" : "#f0f2f5",
+            padding: screens.xs ? 12 : 24,
+            background: themeColors.bgApp,
           }}
         >
           <Row
             gutter={[16, 16]}
             justify="space-between"
             align="middle"
-            style={{ marginBottom: 16 }}
+            style={{ marginBottom: 20 }}
           >
-            <Col xs={24} lg={16}>
-              <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+            <Col xs={24} lg={18}>
+              <div
+                style={{
+                  display: "flex",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                }}
+              >
                 <Upload
                   beforeUpload={handleFileUpload}
                   showUploadList={false}
@@ -2839,8 +4175,16 @@ export default function AdminDashboard() {
                 >
                   <Button
                     type="primary"
-                    icon={<UploadOutlined />}
                     loading={uploading}
+                    style={{
+                      background: "#2563eb",
+                      borderColor: "#2563eb",
+                      color: "#fff",
+                      borderRadius: 8,
+                      fontWeight: 600,
+                      height: 36,
+                      padding: "0 18px",
+                    }}
                   >
                     Upload CSV
                   </Button>
@@ -2849,56 +4193,127 @@ export default function AdminDashboard() {
                   value={selectedMonth}
                   onChange={setSelectedMonth}
                   allowClear={false}
-                  placeholder="Select Payroll Month"
-                  style={{ width: 140 }}
+                  placeholder="Select Month"
+                  style={{
+                    width: 150,
+                    height: 36,
+                    background: themeColors.btnBg,
+                    borderColor: themeColors.borderLight,
+                    color: themeColors.textPrimary,
+                    borderRadius: 8,
+                  }}
                 />
                 <Button
-                  icon={<SettingOutlined />}
                   onClick={() => setHolidayModalOpen(true)}
+                  style={{
+                    background: themeColors.btnBg,
+                    borderColor: themeColors.borderLight,
+                    color: themeColors.btnText,
+                    borderRadius: 8,
+                    height: 36,
+                  }}
                 >
                   Holidays
                 </Button>
                 <Button
-                  icon={showSalary ? <EyeInvisibleOutlined /> : <EyeOutlined />}
                   onClick={() => setShowSalary(!showSalary)}
-                >
-                  {showSalary ? "Hide Revenue" : "Show Revenue"}
-                </Button>
-                <Button
-                  icon={<DollarOutlined />}
-                  onClick={handleManageSalaries}
-                >
-                  Manage Salaries
-                </Button>
-                <Button
-                  icon={<FileExcelOutlined />}
-                  onClick={handleDownloadSalarySheet}
                   style={{
-                    background: "#207e3a",
-                    color: "white",
-                    borderColor: "#207e3a",
+                    background: showSalary
+                      ? darkMode
+                        ? "rgba(37, 99, 235, 0.2)"
+                        : "#eff6ff"
+                      : themeColors.btnBg,
+                    borderColor: showSalary ? "#2563eb" : themeColors.borderLight,
+                    color: showSalary ? "#3b82f6" : themeColors.btnText,
+                    borderRadius: 8,
+                    height: 36,
+                    fontWeight: showSalary ? 600 : 500,
                   }}
                 >
-                  Download Sheet
+                  {showSalary ? "Hide Salary" : "Salary"}
+                </Button>
+                <Button
+                  onClick={handleManageSalaries}
+                  style={{
+                    background: themeColors.btnBg,
+                    borderColor: themeColors.borderLight,
+                    color: themeColors.btnText,
+                    borderRadius: 8,
+                    height: 36,
+                  }}
+                >
+                  Salaries
+                </Button>
+                <Button
+                  onClick={handleDownloadSalarySheet}
+                  style={{
+                    background: themeColors.btnBg,
+                    borderColor: themeColors.borderLight,
+                    color: themeColors.btnText,
+                    borderRadius: 8,
+                    height: 36,
+                  }}
+                >
+                  Download sheet
                 </Button>
               </div>
             </Col>
-            <Col xs={24} lg={8} style={{ textAlign: "right" }}>
+            <Col xs={24} lg={6} style={{ textAlign: "right" }}>
               <div
-                style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}
+                style={{
+                  display: "inline-flex",
+                  background: darkMode ? "#131e32" : "#e2e8f0",
+                  border: darkMode ? "1px solid #27354f" : "1px solid #cbd5e1",
+                  borderRadius: 8,
+                  padding: 3,
+                }}
               >
-                <Button
-                  type={viewMode === "cards" ? "primary" : "default"}
+                <button
+                  type="button"
                   onClick={() => setViewMode("cards")}
+                  style={{
+                    background:
+                      viewMode === "cards" ? "#2563eb" : "transparent",
+                    color:
+                      viewMode === "cards"
+                        ? "#fff"
+                        : darkMode
+                        ? "#94a3b8"
+                        : "#64748b",
+                    border: "none",
+                    borderRadius: 6,
+                    padding: "5px 16px",
+                    fontWeight: 600,
+                    fontSize: 13,
+                    cursor: "pointer",
+                    transition: "all 0.15s",
+                  }}
                 >
                   Cards
-                </Button>
-                <Button
-                  type={viewMode === "table" ? "primary" : "default"}
+                </button>
+                <button
+                  type="button"
                   onClick={() => setViewMode("table")}
+                  style={{
+                    background:
+                      viewMode === "table" ? "#2563eb" : "transparent",
+                    color:
+                      viewMode === "table"
+                        ? "#fff"
+                        : darkMode
+                        ? "#94a3b8"
+                        : "#64748b",
+                    border: "none",
+                    borderRadius: 6,
+                    padding: "5px 16px",
+                    fontWeight: 600,
+                    fontSize: 13,
+                    cursor: "pointer",
+                    transition: "all 0.15s",
+                  }}
                 >
                   Table
-                </Button>
+                </button>
               </div>
             </Col>
           </Row>
@@ -2908,7 +4323,7 @@ export default function AdminDashboard() {
             Object.keys(employeeGroups).length === 0 ? (
               <Empty description="No records found" />
             ) : (
-              <Row gutter={[16, 16]}>
+              <Row gutter={[18, 18]}>
                 {Object.entries(employeeGroups).map(([k, emp]) => {
                   const empContext =
                     contextGroups[emp.employeeId]?.records || [];
@@ -2918,349 +4333,614 @@ export default function AdminDashboard() {
                     null,
                     empContext,
                   );
+                  const shortDaysSummary = getShortDaysSummary(
+                    emp.records,
+                    payroll,
+                  );
+                  const absentCount = (payroll.missingDays || []).length;
+                  const isNetEarnedPerfect =
+                    Number(payroll.netEarningDays) >=
+                    Number(payroll.daysInMonth);
+                  const netEarnedColor = isNetEarnedPerfect
+                    ? darkMode
+                      ? "#34d399"
+                      : "#16a34a"
+                    : darkMode
+                    ? "#f87171"
+                    : "#dc2626";
+
+                  const initials = (emp.employeeName || "E")
+                    .split(" ")
+                    .map((w) => w[0])
+                    .filter(Boolean)
+                    .slice(0, 2)
+                    .join("")
+                    .toUpperCase();
+
                   return (
                     <Col
                       key={k}
                       xs={24}
                       sm={24}
                       md={12}
-                      lg={12}
                       xl={8}
                       style={{ display: "flex" }}
                     >
-                      <Card
-                        hoverable
-                        title={
-                          <>
-                            <UserOutlined /> {emp.employeeName}
-                          </>
-                        }
-                        extra={<Tag color="blue">ID: {emp.employeeId}</Tag>}
+                      <div
                         style={{
-                          backgroundColor: darkMode ? "#1f1f1f" : "#fff",
-                          height: "100%",
+                          background: themeColors.bgCard,
+                          border: `1px solid ${themeColors.border}`,
+                          borderRadius: 14,
+                          boxShadow: themeColors.cardShadow,
+                          padding: "20px 22px",
+                          width: "100%",
                           display: "flex",
                           flexDirection: "column",
+                          justifyContent: "space-between",
+                          gap: 16,
                         }}
-                        bodyStyle={{
-                          flex: 1,
-                          display: "flex",
-                          flexDirection: "column",
-                        }}
-                        actions={[
-                          <Button
-                            type="link"
-                            icon={<DollarOutlined />}
-                            onClick={() => openAddIncentive(emp)}
-                          >
-                            Add Incentive
-                          </Button>,
-                        ]}
                       >
-                        {renderPayrollStats(payroll, darkMode, emp)}
-
-                        <Statistic
-                          title="Department"
-                          value={emp.department}
-                          prefix={<UserOutlined />}
-                          valueStyle={{ fontSize: 14 }}
-                        />
-                        <Statistic
-                          title="Total Records"
-                          value={emp.totalRecords}
-                          prefix={<CalendarOutlined />}
-                          valueStyle={{ fontSize: 14 }}
-                        />
-
-                        <Collapse size="small" ghost style={{ marginTop: 12 }}>
-                          <Panel
-                            header={`View ${emp.records.length} Record(s)`}
-                            key="1"
+                        {/* Top Section */}
+                        <div>
+                          {/* Header: Avatar, Name, ID & Open Table Action */}
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "flex-start",
+                              gap: 12,
+                              marginBottom: 14,
+                            }}
                           >
-                            <div style={{ maxHeight: 400, overflowY: "auto" }}>
-                              {emp.records.map((rec, idx) => {
-                                let dailyHours = 0;
-                                if (
-                                  rec.punchTimes &&
-                                  rec.punchTimes.length > 0
-                                ) {
-                                  const { totalHours } = calculateTimes(
-                                    rec.punchTimes,
-                                  );
-                                  if (totalHours) {
-                                    const [h, m] = totalHours
-                                      .split(":")
-                                      .map(Number);
-                                    dailyHours = h + m / 60;
-                                  }
-                                } else if (rec.hours) {
-                                  const [h, m] = rec.hours
-                                    .split(":")
-                                    .map(Number);
-                                  dailyHours = h + m / 60;
-                                }
-                                const d = dayjs(
-                                  rec.date,
-                                  [
-                                    "YYYY-MM-DD",
-                                    "DD-MM-YYYY",
-                                    "MM/DD/YYYY",
-                                    "DD/MM/YYYY",
-                                    "YYYY/MM/DD",
-                                  ],
-                                  true,
-                                );
-                                const isWeekend =
-                                  d.day() === 0 || d.day() === 6;
-                                const isGranted = (
-                                  payroll.grantedShortageDates || []
-                                ).includes(rec.date);
-                                let statusTag = null;
-                                let rowStyle = {};
-                                let showApproveBtn = false;
-
-                                // Color Logic Refinement (Pastel / Soft)
-                                if (rec.isLeave) {
-                                  if (rec.leaveType === "Paid") {
-                                    rowStyle = {
-                                      border: "1px solid #b7eb8f",
-                                      background: darkMode
-                                        ? "rgba(183, 235, 143, 0.1)"
-                                        : "#f6ffed",
-                                    };
-                                    statusTag = (
-                                      <Tag color="success">Paid Leave</Tag>
-                                    );
-                                  } else {
-                                    rowStyle = {
-                                      border: "1px solid #d9d9d9",
-                                      background: darkMode
-                                        ? "#1f1f1f"
-                                        : "#fafafa",
-                                    };
-                                    statusTag = (
-                                      <Tag color="default">Unpaid Leave</Tag>
-                                    );
-                                  }
-                                } else if (isWeekend) {
-                                  rowStyle = {
-                                    border: darkMode
-                                      ? "1px solid #d4b106"
-                                      : "1px solid #fffb8f",
-                                    background: darkMode
-                                      ? "rgba(212, 177, 6, 0.1)"
-                                      : "#fffbe6",
-                                  };
-                                  if (rec.weekendApproved) {
-                                    statusTag = (
-                                      <Tag color="success">Approved</Tag>
-                                    );
-                                  } else {
-                                    statusTag = (
-                                      <Tag color="warning">Action Needed</Tag>
-                                    );
-                                    showApproveBtn = true;
-                                  }
-                                } else if (dailyHours < 3) {
-                                  rowStyle = {
-                                    border: darkMode
-                                      ? "1px solid #cf1322"
-                                      : "1px solid #ffccc7",
-                                    background: darkMode
-                                      ? "rgba(207, 19, 34, 0.1)"
-                                      : "#fff2f0",
-                                  };
-                                  statusTag = (
-                                    <Tag color="error">Low Hours</Tag>
-                                  );
-                                } else {
-                                  // Default OK or Boosted
-                                  if (rec.isBoosted) {
-                                    rowStyle = {
-                                      border: "1px solid #52c41a", // Green border for boosted
-                                      background: darkMode
-                                        ? "rgba(82, 196, 26, 0.1)"
-                                        : "#f6ffed", // Light green background
-                                    };
-                                    statusTag = (
-                                      <Tag color="success">Boosted (Bank)</Tag>
-                                    );
-                                  } else {
-                                    statusTag = (
-                                      <Tag color="processing">OK</Tag>
-                                    );
-                                  }
-                                }
-
-                                if (isGranted) {
-                                  rowStyle = {
-                                    border: "1px solid #faad14",
-                                    background: darkMode
-                                      ? "rgba(250, 173, 20, 0.1)"
-                                      : "#fff7e6",
-                                  };
-                                  statusTag = <Tag color="gold">Granted</Tag>;
-                                }
-
-                                return (
-                                  <Card
-                                    key={rec.id || idx}
-                                    size="small"
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 12,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: 42,
+                                  height: 42,
+                                  borderRadius: "50%",
+                                  background:
+                                    "linear-gradient(135deg, #2563eb, #1d4ed8)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  color: "#fff",
+                                  fontWeight: 700,
+                                  fontSize: 15,
+                                  flexShrink: 0,
+                                  boxShadow: "0 2px 8px rgba(37,99,235,0.3)",
+                                }}
+                              >
+                                {initials}
+                              </div>
+                              <div>
+                                <div
+                                  style={{
+                                    color: themeColors.textPrimary,
+                                    fontWeight: 700,
+                                    fontSize: 16,
+                                    lineHeight: 1.3,
+                                  }}
+                                >
+                                  {emp.employeeName}
+                                </div>
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    marginTop: 3,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span
                                     style={{
-                                      marginBottom: 8,
-                                      backgroundColor: darkMode
-                                        ? "#1f1f1f"
-                                        : "#fff",
-                                      ...rowStyle,
+                                      background: darkMode
+                                        ? "rgba(59, 130, 246, 0.15)"
+                                        : "#eff6ff",
+                                      color: "#3b82f6",
+                                      border: darkMode
+                                        ? "1px solid rgba(59, 130, 246, 0.3)"
+                                        : "1px solid #bfdbfe",
+                                      borderRadius: 12,
+                                      padding: "1px 8px",
+                                      fontSize: 11,
+                                      fontWeight: 600,
                                     }}
                                   >
-                                    <div
+                                    ID: {emp.employeeId}
+                                  </span>
+                                  {emp.department && (
+                                    <span
                                       style={{
-                                        display: "flex",
-                                        justifyContent: "space-between",
-                                        marginBottom: 4,
+                                        color: themeColors.textMuted,
+                                        fontSize: 12,
                                       }}
                                     >
-                                      <Tag color="purple">
-                                        <CalendarOutlined /> {rec.date || "N/A"}
-                                      </Tag>
-                                      {statusTag}
-                                    </div>
-                                    <Tag color="green">
-                                      Punches: {rec.numberOfPunches || "0"}
-                                    </Tag>
-                                    <Row gutter={8} style={{ margin: "8px 0" }}>
-                                      <Col span={8}>
-                                        <div
-                                          style={{
-                                            fontSize: 12,
-                                            color: "#666",
-                                          }}
-                                        >
-                                          In Time
-                                        </div>
-                                        <div style={{ fontWeight: "bold" }}>
-                                          {rec.inTime || "-"}
-                                        </div>
-                                      </Col>
-                                      <Col span={8}>
-                                        <div
-                                          style={{
-                                            fontSize: 12,
-                                            color: "#666",
-                                          }}
-                                        >
-                                          Out Time
-                                        </div>
-                                        <div style={{ fontWeight: "bold" }}>
-                                          {rec.outTime || "-"}
-                                        </div>
-                                      </Col>
-                                      <Col span={8}>
-                                        <div
-                                          style={{
-                                            fontSize: 12,
-                                            color: "#666",
-                                          }}
-                                        >
-                                          Hours
-                                        </div>
-                                        <div
-                                          style={{
-                                            fontWeight: "bold",
-                                            color: "#1890ff",
-                                          }}
-                                        >
-                                          {rec.hours || "-"}
-                                        </div>
-                                      </Col>
-                                    </Row>
-                                    {rec.punchTimes?.length > 0 && (
-                                      <div>
-                                        <div
-                                          style={{
-                                            fontSize: 12,
-                                            color: "#666",
-                                            marginBottom: 4,
-                                          }}
-                                        >
-                                          All Punch Times:
-                                        </div>
-                                        <div
-                                          style={{
-                                            display: "flex",
-                                            flexWrap: "wrap",
-                                            gap: 4,
-                                          }}
-                                        >
-                                          {rec.punchTimes.map((t, i) => {
-                                            const isHighlighted = (
-                                              rec.highlightedTimes || []
-                                            ).includes(t);
-                                            return (
-                                              <Tag
-                                                key={i}
-                                                color={
-                                                  isHighlighted
-                                                    ? "gold"
-                                                    : "blue"
-                                                }
-                                                style={
-                                                  isHighlighted
-                                                    ? {
-                                                        fontWeight: "bold",
-                                                        border:
-                                                          "1px solid #d4b106",
-                                                        color: "black",
-                                                      }
-                                                    : {}
-                                                }
-                                              >
-                                                {t}
-                                              </Tag>
-                                            );
-                                          })}
-                                          {rec.isEdited && (
-                                            <Tag color="purple">Edited</Tag>
-                                          )}
-                                        </div>
-                                      </div>
-                                    )}
-
-                                    <div
-                                      style={{
-                                        marginTop: 8,
-                                        display: "flex",
-                                        gap: 8,
-                                      }}
-                                    >
-                                      <Button
-                                        type="link"
-                                        size="small"
-                                        icon={<EditOutlined />}
-                                        onClick={() => openEdit(rec)}
-                                      >
-                                        Edit
-                                      </Button>
-                                      {showApproveBtn && (
-                                        <Button
-                                          type="primary"
-                                          size="small"
-                                          onClick={() =>
-                                            handleApproveWeekend(rec.id)
-                                          }
-                                        >
-                                          Approve
-                                        </Button>
-                                      )}
-                                    </div>
-                                  </Card>
-                                );
-                              })}
+                                      · {emp.department}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
                             </div>
-                          </Panel>
-                        </Collapse>
-                      </Card>
+
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={<TableOutlined />}
+                              onClick={() => {
+                                setSelectedEmployeeKey(
+                                  emp.employeeId || emp.employeeName,
+                                );
+                                setViewMode("table");
+                              }}
+                              style={{
+                                color: "#2563eb",
+                                fontWeight: 600,
+                                fontSize: 12,
+                                background: darkMode
+                                  ? "rgba(37,99,235,0.12)"
+                                  : "#eff6ff",
+                                borderRadius: 8,
+                                padding: "4px 10px",
+                                height: "auto",
+                              }}
+                            >
+                              Table
+                            </Button>
+                          </div>
+
+                          {/* Quick Status Pill */}
+                          <div
+                            style={{
+                              padding: "7px 12px",
+                              borderRadius: 8,
+                              fontSize: 12,
+                              fontWeight: 500,
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              background: isNetEarnedPerfect
+                                ? darkMode
+                                  ? "rgba(52, 211, 153, 0.12)"
+                                  : "#ecfdf5"
+                                : darkMode
+                                ? "rgba(245, 158, 11, 0.12)"
+                                : "#fffbeb",
+                              color: isNetEarnedPerfect
+                                ? darkMode
+                                  ? "#34d399"
+                                  : "#059669"
+                                : darkMode
+                                ? "#fbbf24"
+                                : "#d97706",
+                              border: isNetEarnedPerfect
+                                ? darkMode
+                                  ? "1px solid rgba(52, 211, 153, 0.25)"
+                                  : "1px solid #a7f3d0"
+                                : darkMode
+                                ? "1px solid rgba(245, 158, 11, 0.25)"
+                                : "1px solid #fde68a",
+                              marginBottom: 14,
+                            }}
+                          >
+                            <span>
+                              {isNetEarnedPerfect
+                                ? "✓ Full Month Net Earned"
+                                : payroll.passedDifference < 0
+                                ? `${Math.abs(payroll.passedDifference).toFixed(1)}h behind schedule`
+                                : "On track with target"}
+                            </span>
+                            {absentCount > 0 ? (
+                              <span
+                                style={{
+                                  background: darkMode
+                                    ? "rgba(239, 68, 68, 0.2)"
+                                    : "#fee2e2",
+                                  color: darkMode ? "#f87171" : "#dc2626",
+                                  padding: "1px 7px",
+                                  borderRadius: 10,
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {absentCount} leave
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: 11, opacity: 0.85 }}>
+                                0 leave
+                              </span>
+                            )}
+                          </div>
+
+                          {/* 2x2 Clean Micro Metrics Grid */}
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "1fr 1fr",
+                              gap: 10,
+                              marginBottom: 12,
+                            }}
+                          >
+                            {/* Box 1: Net Earned */}
+                            <div
+                              style={{
+                                background: darkMode ? "#101b2d" : "#f8fafc",
+                                border: `1px solid ${themeColors.borderLight}`,
+                                borderRadius: 10,
+                                padding: "10px 12px",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  color: themeColors.textSecondary,
+                                  fontSize: 11,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                Net Earned
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  gap: 4,
+                                  marginTop: 4,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: 20,
+                                    fontWeight: 700,
+                                    color: netEarnedColor,
+                                  }}
+                                >
+                                  {payroll.netEarningDays}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    color: themeColors.textMuted,
+                                  }}
+                                >
+                                  / {payroll.daysInMonth}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  height: 3,
+                                  borderRadius: 2,
+                                  background: themeColors.progressBarTrack,
+                                  marginTop: 6,
+                                  marginBottom: 4,
+                                  overflow: "hidden",
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    height: "100%",
+                                    width: `${Math.min(
+                                      100,
+                                      (payroll.netEarningDays /
+                                        payroll.daysInMonth) *
+                                        100,
+                                    )}%`,
+                                    background: netEarnedColor,
+                                  }}
+                                />
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 10,
+                                  color: themeColors.textMuted,
+                                  whiteSpace: "nowrap",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                }}
+                              >
+                                {payroll.creditBank
+                                  ? `+${payroll.creditBank.toFixed(1)}d bank`
+                                  : "0 bank"}{" "}
+                                · {payroll.totalLeaves || 0} leaves
+                              </div>
+                            </div>
+
+                            {/* Box 2: Days Passed */}
+                            <div
+                              style={{
+                                background: darkMode ? "#101b2d" : "#f8fafc",
+                                border: `1px solid ${themeColors.borderLight}`,
+                                borderRadius: 10,
+                                padding: "10px 12px",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  color: themeColors.textSecondary,
+                                  fontSize: 11,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                Days Passed
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  gap: 4,
+                                  marginTop: 4,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: 20,
+                                    fontWeight: 700,
+                                    color: themeColors.textPrimary,
+                                  }}
+                                >
+                                  {payroll.passedWorkingDays}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    color: themeColors.textMuted,
+                                  }}
+                                >
+                                  / {payroll.workingDays}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 10,
+                                  color: themeColors.textMuted,
+                                  marginTop: 13,
+                                }}
+                              >
+                                {emp.totalRecords} records tracked
+                              </div>
+                            </div>
+
+                            {/* Box 3: Present Hours */}
+                            <div
+                              style={{
+                                background: darkMode ? "#101b2d" : "#f8fafc",
+                                border: `1px solid ${themeColors.borderLight}`,
+                                borderRadius: 10,
+                                padding: "10px 12px",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  color: themeColors.textSecondary,
+                                  fontSize: 11,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                Present Hours
+                              </div>
+                              <div style={{ marginTop: 4 }}>
+                                <span
+                                  style={{
+                                    fontSize: 20,
+                                    fontWeight: 700,
+                                    color: darkMode ? "#38bdf8" : "#0284c7",
+                                  }}
+                                >
+                                  {payroll.passedEligibleHours
+                                    ? payroll.passedEligibleHours.toFixed(1)
+                                    : "0.0"}
+                                  h
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 10,
+                                  color: themeColors.textMuted,
+                                  marginTop: 4,
+                                }}
+                              >
+                                target: {payroll.targetHours || 0}h
+                              </div>
+                            </div>
+
+                            {/* Box 4: Balance / Extra */}
+                            <div
+                              style={{
+                                background: darkMode ? "#101b2d" : "#f8fafc",
+                                border: `1px solid ${themeColors.borderLight}`,
+                                borderRadius: 10,
+                                padding: "10px 12px",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  color: themeColors.textSecondary,
+                                  fontSize: 11,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                {payroll.passedDifference < 0
+                                  ? "Behind Target"
+                                  : "Ahead Target"}
+                              </div>
+                              <div style={{ marginTop: 4 }}>
+                                <span
+                                  style={{
+                                    fontSize: 20,
+                                    fontWeight: 700,
+                                    color:
+                                      payroll.passedDifference < 0
+                                        ? darkMode
+                                          ? "#f87171"
+                                          : "#dc2626"
+                                        : darkMode
+                                        ? "#34d399"
+                                        : "#16a34a",
+                                  }}
+                                >
+                                  {Math.abs(payroll.passedDifference).toFixed(1)}h
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 10,
+                                  color: darkMode ? "#2dd4bf" : "#0d9488",
+                                  fontWeight: 500,
+                                  marginTop: 4,
+                                }}
+                              >
+                                +{(payroll.totalExtraHours || 0).toFixed(1)}h extra
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Lowest Hours snippet if any */}
+                          {shortDaysSummary && (
+                            <div
+                              style={{
+                                background: themeColors.bannerBg,
+                                border: themeColors.bannerBorder,
+                                borderRadius: 8,
+                                padding: "7px 10px",
+                                fontSize: 11,
+                                color: themeColors.bannerTitle,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                marginBottom: 10,
+                              }}
+                            >
+                              <span>⚠️</span>
+                              <span>
+                                Lowest:{" "}
+                                <strong>
+                                  {dayjs(
+                                    shortDaysSummary.lastShortDay.date,
+                                  ).format("D MMM")}
+                                </strong>{" "}
+                                (
+                                {shortDaysSummary.lastShortDay
+                                  .presentHoursFormatted || "0:00"}{" "}
+                                worked,{" "}
+                                {shortDaysSummary.lastShortDay
+                                  .hoursShortByFormatted || "0:00"}{" "}
+                                short)
+                              </span>
+                            </div>
+                          )}
+
+                          {/* Revenue / Salary Strip */}
+                          {showSalary && (
+                            <div
+                              style={{
+                                background: darkMode
+                                  ? "rgba(16, 185, 129, 0.08)"
+                                  : "#f0fdf4",
+                                border: darkMode
+                                  ? "1px solid rgba(16, 185, 129, 0.2)"
+                                  : "1px solid #bbf7d0",
+                                borderRadius: 8,
+                                padding: "8px 12px",
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                marginBottom: 10,
+                              }}
+                            >
+                              <div>
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    color: themeColors.textSecondary,
+                                    display: "block",
+                                  }}
+                                >
+                                  Est. Salary
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: 16,
+                                    fontWeight: 700,
+                                    color: darkMode ? "#34d399" : "#16a34a",
+                                  }}
+                                >
+                                  ₹
+                                  {Math.round(
+                                    payroll.payableSalary || 0,
+                                  ).toLocaleString()}
+                                </span>
+                              </div>
+                              {payroll.incentiveAmount > 0 && (
+                                <span
+                                  style={{
+                                    background: darkMode
+                                      ? "rgba(245, 158, 11, 0.2)"
+                                      : "#fef3c7",
+                                    color: darkMode ? "#fbbf24" : "#d97706",
+                                    padding: "2px 8px",
+                                    borderRadius: 10,
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  +₹{payroll.incentiveAmount} inc
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Card Bottom Actions */}
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 8,
+                            alignItems: "center",
+                            borderTop: `1px solid ${themeColors.borderLight}`,
+                            paddingTop: 12,
+                          }}
+                        >
+                          <Button
+                            type="primary"
+                            style={{
+                              flex: 1,
+                              background: "#2563eb",
+                              borderColor: "#2563eb",
+                              borderRadius: 8,
+                              fontWeight: 600,
+                              fontSize: 12,
+                              height: 32,
+                            }}
+                            onClick={() => {
+                              setSelectedEmployeeKey(
+                                emp.employeeId || emp.employeeName,
+                              );
+                              setViewMode("table");
+                            }}
+                          >
+                            Open Table
+                          </Button>
+                          <Button
+                            style={{
+                              background: themeColors.btnBg,
+                              borderColor: themeColors.borderLight,
+                              color: themeColors.btnText,
+                              borderRadius: 8,
+                              fontSize: 12,
+                              height: 32,
+                            }}
+                            onClick={() => openAddIncentive(emp)}
+                          >
+                            + Incentive
+                          </Button>
+                        </div>
+                      </div>
+
                     </Col>
                   );
                 })}
@@ -3269,7 +4949,964 @@ export default function AdminDashboard() {
           ) : Object.keys(employeeGroups).length === 0 ? (
             <Empty description="No records found" />
           ) : (
-            <Tabs type="card" items={tabItems} />
+            <div>
+              {/* Employee Horizontal Pill Selector */}
+              <div
+                style={{
+                  display: "flex",
+                  gap: 8,
+                  overflowX: "auto",
+                  paddingBottom: 8,
+                  marginBottom: 20,
+                }}
+                className="hide-scrollbar"
+              >
+                {tabItems.map((item) => {
+                  const isSelected = activeItem && item.key === activeItem.key;
+                  return (
+                    <button
+                      key={item.key}
+                      onClick={() => setSelectedEmployeeKey(item.key)}
+                      style={{
+                        background: isSelected
+                          ? themeColors.activePillBg
+                          : themeColors.inactivePillBg,
+                        color: isSelected
+                          ? themeColors.activePillText
+                          : themeColors.inactivePillText,
+                        border: isSelected
+                          ? "none"
+                          : themeColors.inactivePillBorder,
+                        borderRadius: 24,
+                        padding: "6px 16px",
+                        fontWeight: isSelected ? 700 : 500,
+                        fontSize: 13,
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                        boxShadow: isSelected
+                          ? darkMode
+                            ? "none"
+                            : "0 2px 4px rgba(37,99,235,0.25)"
+                          : darkMode
+                          ? "none"
+                          : "0 1px 2px rgba(0,0,0,0.03)",
+                        transition: "all 0.15s ease-in-out",
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activeItem && (
+                <>
+                  {/* Selected Employee Title & Incentives Header */}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginBottom: 16,
+                      flexWrap: "wrap",
+                      gap: 12,
+                    }}
+                  >
+                    <div>
+                      <span
+                        style={{
+                          fontSize: 22,
+                          fontWeight: 700,
+                          color: themeColors.textPrimary,
+                        }}
+                      >
+                        {activeItem.emp.employeeName}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 14,
+                          color: themeColors.textSecondary,
+                          marginLeft: 8,
+                        }}
+                      >
+                        · ID {activeItem.emp.employeeId} ·{" "}
+                        {selectedMonth
+                          ? selectedMonth.format("MMMM YYYY")
+                          : ""}
+                      </span>
+                    </div>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 10 }}
+                    >
+                      <span style={{ color: themeColors.textSecondary, fontSize: 13 }}>
+                        Incentives:{" "}
+                        {activeItem.payroll.incentiveAmount
+                          ? `+${activeItem.payroll.incentiveAmount}`
+                          : "none"}
+                      </span>
+                      <Button
+                        size="small"
+                        icon={<PlusOutlined />}
+                        onClick={() => openAddIncentive(activeItem.emp)}
+                        style={{
+                          background: themeColors.btnBg,
+                          borderColor: themeColors.borderLight,
+                          color: themeColors.btnText,
+                          borderRadius: 6,
+                          fontSize: 12,
+                        }}
+                      >
+                        Add
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Salary Summary Card (visible when showSalary is toggled) */}
+                  {showSalary && (
+                    <div
+                      style={{
+                        background: darkMode
+                          ? "linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(6, 78, 59, 0.2))"
+                          : "#f0fdf4",
+                        border: darkMode
+                          ? "1px solid rgba(52, 211, 153, 0.3)"
+                          : "1px solid #bbf7d0",
+                        borderRadius: 12,
+                        padding: "16px 20px",
+                        marginBottom: 20,
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 16,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                        <div
+                          style={{
+                            width: 44,
+                            height: 44,
+                            borderRadius: 10,
+                            background: darkMode
+                              ? "rgba(52, 211, 153, 0.2)"
+                              : "#dcfce7",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            color: darkMode ? "#34d399" : "#16a34a",
+                            fontSize: 22,
+                            fontWeight: 700,
+                          }}
+                        >
+                          ₹
+                        </div>
+                        <div>
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: themeColors.textSecondary,
+                              fontWeight: 500,
+                            }}
+                          >
+                            Estimated Payable Salary ·{" "}
+                            {selectedMonth ? selectedMonth.format("MMMM YYYY") : ""}
+                          </div>
+                          <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginTop: 2 }}>
+                            <span
+                              style={{
+                                fontSize: 28,
+                                fontWeight: 800,
+                                color: darkMode ? "#34d399" : "#16a34a",
+                              }}
+                            >
+                              {formatCurrency(activeItem.payroll.payableSalary)}
+                            </span>
+                            <span style={{ fontSize: 13, color: themeColors.textMuted }}>
+                              Base: {formatCurrency(activeItem.payroll.monthlySalary || 30000)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 16,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ textAlign: "right", fontSize: 12, color: themeColors.textMuted }}>
+                          <div>
+                            Daily Rate:{" "}
+                            <strong style={{ color: themeColors.textPrimary }}>
+                              {formatCurrency(
+                                (activeItem.payroll.monthlySalary || 30000) /
+                                  activeItem.payroll.daysInMonth,
+                              )}
+                            </strong>
+                            /day
+                          </div>
+                          <div style={{ marginTop: 2 }}>
+                            Net Earned:{" "}
+                            <strong style={{ color: themeColors.textPrimary }}>
+                              {activeItem.payroll.netEarningDays}
+                            </strong>{" "}
+                            / {activeItem.payroll.daysInMonth} days
+                          </div>
+                        </div>
+
+                        {activeItem.payroll.incentiveAmount > 0 ? (
+                          <span
+                            style={{
+                              background: darkMode
+                                ? "rgba(245, 158, 11, 0.2)"
+                                : "#fef3c7",
+                              color: darkMode ? "#fbbf24" : "#d97706",
+                              border: darkMode
+                                ? "1px solid rgba(245, 158, 11, 0.35)"
+                                : "1px solid #fde68a",
+                              padding: "4px 10px",
+                              borderRadius: 8,
+                              fontSize: 12,
+                              fontWeight: 600,
+                            }}
+                          >
+                            +{formatCurrency(activeItem.payroll.incentiveAmount)} Incentive
+                          </span>
+                        ) : (
+                          <Button
+                            size="small"
+                            icon={<PlusOutlined />}
+                            onClick={() => openAddIncentive(activeItem.emp)}
+                            style={{
+                              background: themeColors.btnBg,
+                              borderColor: themeColors.borderLight,
+                              color: themeColors.btnText,
+                              borderRadius: 8,
+                              fontSize: 12,
+                            }}
+                          >
+                            Add Incentive
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 5 KPI Summary Cards */}
+                  <Row gutter={[14, 14]} style={{ marginBottom: 20 }}>
+                    {/* Card 1: Net earned days */}
+                    <Col
+                      xs={24}
+                      sm={12}
+                      md={8}
+                      lg={4.8}
+                      style={{ flex: "1 1 180px" }}
+                    >
+                      {(() => {
+                        const isNetEarnedPerfect =
+                          Number(activeItem.payroll.netEarningDays) >=
+                          Number(activeItem.payroll.daysInMonth);
+                        const netEarnedColor = isNetEarnedPerfect
+                          ? darkMode
+                            ? "#34d399"
+                            : "#16a34a"
+                          : darkMode
+                          ? "#f87171"
+                          : "#dc2626";
+
+                        return (
+                          <div
+                            style={{
+                              background: themeColors.bgCard,
+                              border: `1px solid ${themeColors.border}`,
+                              boxShadow: themeColors.cardShadow,
+                              borderRadius: 12,
+                              padding: "16px 20px",
+                              height: "100%",
+                              display: "flex",
+                              flexDirection: "column",
+                              justifyContent: "space-between",
+                            }}
+                          >
+                            <div
+                              style={{
+                                color: themeColors.textSecondary,
+                                fontSize: 13,
+                                fontWeight: 500,
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                              }}
+                            >
+                              <span>Net earned days</span>
+                              {isNetEarnedPerfect && (
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    color: darkMode ? "#34d399" : "#16a34a",
+                                    background: darkMode
+                                      ? "rgba(52, 211, 153, 0.15)"
+                                      : "#dcfce7",
+                                    padding: "2px 8px",
+                                    borderRadius: 10,
+                                  }}
+                                >
+                                  Perfect
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              style={{
+                                marginTop: 8,
+                                display: "flex",
+                                alignItems: "baseline",
+                                gap: 6,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: 32,
+                                  fontWeight: 700,
+                                  color: netEarnedColor,
+                                }}
+                              >
+                                {activeItem.payroll.netEarningDays}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 18,
+                                  color: themeColors.textSecondary,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                / {activeItem.payroll.daysInMonth}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                height: 4,
+                                borderRadius: 2,
+                                background: themeColors.progressBarTrack,
+                                marginTop: 12,
+                                marginBottom: 8,
+                                overflow: "hidden",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  height: "100%",
+                                  width: `${Math.min(
+                                    100,
+                                    (activeItem.payroll.netEarningDays /
+                                      activeItem.payroll.daysInMonth) *
+                                      100,
+                                  )}%`,
+                                  background: netEarnedColor,
+                                }}
+                              />
+                            </div>
+                            <div style={{ color: themeColors.textMuted, fontSize: 11 }}>
+                              Includes{" "}
+                              {activeItem.payroll.creditBank
+                                ? activeItem.payroll.creditBank.toFixed(2)
+                                : 0}{" "}
+                              days from bank ·{" "}
+                              {activeItem.payroll.totalLeaves || 0} leaves
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </Col>
+
+                    {/* Card 2: Days passed */}
+                    <Col
+                      xs={24}
+                      sm={12}
+                      md={8}
+                      lg={4.8}
+                      style={{ flex: "1 1 180px" }}
+                    >
+                      {(() => {
+                        const absentCount =
+                          (activeItem.payroll.missingDays || []).length;
+                        return (
+                          <div
+                            style={{
+                              background: themeColors.bgCard,
+                              border: `1px solid ${themeColors.border}`,
+                              boxShadow: themeColors.cardShadow,
+                              borderRadius: 12,
+                              padding: "16px 20px",
+                              height: "100%",
+                              display: "flex",
+                              flexDirection: "column",
+                              justifyContent: "space-between",
+                            }}
+                          >
+                            <div
+                              style={{
+                                color: themeColors.textSecondary,
+                                fontSize: 13,
+                                fontWeight: 500,
+                              }}
+                            >
+                              Days passed
+                            </div>
+                            <div
+                              style={{
+                                marginTop: 8,
+                                display: "flex",
+                                alignItems: "baseline",
+                                gap: 6,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: 32,
+                                  fontWeight: 700,
+                                  color: themeColors.textPrimary,
+                                }}
+                              >
+                                {activeItem.payroll.passedWorkingDays}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 18,
+                                  color: themeColors.textSecondary,
+                                  fontWeight: 500,
+                                }}
+                              >
+                                / {activeItem.payroll.workingDays}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 12, marginTop: 22 }}>
+                              {absentCount > 0 ? (
+                                <span
+                                  style={{
+                                    color: darkMode ? "#f87171" : "#dc2626",
+                                    fontWeight: 600,
+                                    background: darkMode
+                                      ? "rgba(239, 68, 68, 0.15)"
+                                      : "#fee2e2",
+                                    padding: "2px 8px",
+                                    borderRadius: 10,
+                                    display: "inline-block",
+                                  }}
+                                >
+                                  {absentCount} leave
+                                </span>
+                              ) : (
+                                <span
+                                  style={{
+                                    color: darkMode ? "#34d399" : "#16a34a",
+                                    fontWeight: 500,
+                                  }}
+                                >
+                                  0 leave
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </Col>
+
+                    {/* Card 3: Present hours */}
+                    <Col
+                      xs={24}
+                      sm={12}
+                      md={8}
+                      lg={4.8}
+                      style={{ flex: "1 1 180px" }}
+                    >
+                      <div
+                        style={{
+                          background: themeColors.bgCard,
+                          border: `1px solid ${themeColors.border}`,
+                          boxShadow: themeColors.cardShadow,
+                          borderRadius: 12,
+                          padding: "16px 20px",
+                          height: "100%",
+                          display: "flex",
+                          flexDirection: "column",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <div
+                          style={{
+                            color: themeColors.textSecondary,
+                            fontSize: 13,
+                            fontWeight: 500,
+                          }}
+                        >
+                          Present hours
+                        </div>
+                        <div style={{ marginTop: 8 }}>
+                          <span
+                            style={{
+                              fontSize: 32,
+                              fontWeight: 700,
+                              color: darkMode ? "#38bdf8" : "#0284c7",
+                            }}
+                          >
+                            {activeItem.payroll.passedEligibleHours
+                              ? activeItem.payroll.passedEligibleHours.toFixed(2)
+                              : "0.00"}
+                          </span>
+                        </div>
+                        <div
+                          style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 22 }}
+                        >
+                          of {activeItem.payroll.targetHours || 0}h target
+                        </div>
+                      </div>
+                    </Col>
+
+                    {/* Card 4: Behind by / Ahead by */}
+                    <Col
+                      xs={24}
+                      sm={12}
+                      md={8}
+                      lg={4.8}
+                      style={{ flex: "1 1 180px" }}
+                    >
+                      <div
+                        style={{
+                          background: themeColors.bgCard,
+                          border: `1px solid ${themeColors.border}`,
+                          boxShadow: themeColors.cardShadow,
+                          borderRadius: 12,
+                          padding: "16px 20px",
+                          height: "100%",
+                          display: "flex",
+                          flexDirection: "column",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <div
+                          style={{
+                            color: themeColors.textSecondary,
+                            fontSize: 13,
+                            fontWeight: 500,
+                          }}
+                        >
+                          {activeItem.payroll.passedDifference < 0
+                            ? "Behind by"
+                            : "Ahead by"}
+                        </div>
+                        <div style={{ marginTop: 8 }}>
+                          <span
+                            style={{
+                              fontSize: 32,
+                              fontWeight: 700,
+                              color:
+                                activeItem.payroll.passedDifference < 0
+                                  ? darkMode ? "#f87171" : "#dc2626"
+                                  : darkMode ? "#34d399" : "#16a34a",
+                            }}
+                          >
+                            {Math.abs(activeItem.payroll.passedDifference).toFixed(
+                              2,
+                            )}
+                            h
+                          </span>
+                        </div>
+                        <div
+                          style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 22 }}
+                        >
+                          {activeItem.payroll.passedDifference < 0
+                            ? "still to make up"
+                            : "ahead of target"}
+                        </div>
+                      </div>
+                    </Col>
+
+                    {/* Card 5: Extra hours */}
+                    <Col
+                      xs={24}
+                      sm={12}
+                      md={8}
+                      lg={4.8}
+                      style={{ flex: "1 1 180px" }}
+                    >
+                      <div
+                        style={{
+                          background: themeColors.bgCard,
+                          border: `1px solid ${themeColors.border}`,
+                          boxShadow: themeColors.cardShadow,
+                          borderRadius: 12,
+                          padding: "16px 20px",
+                          height: "100%",
+                          display: "flex",
+                          flexDirection: "column",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <div
+                          style={{
+                            color: themeColors.textSecondary,
+                            fontSize: 13,
+                            fontWeight: 500,
+                          }}
+                        >
+                          Extra hours
+                        </div>
+                        <div style={{ marginTop: 8 }}>
+                          <span
+                            style={{
+                              fontSize: 32,
+                              fontWeight: 700,
+                              color: darkMode ? "#2dd4bf" : "#0d9488",
+                            }}
+                          >
+                            +
+                            {(activeItem.payroll.totalExtraHours || 0).toFixed(2)}
+                            h
+                          </span>
+                        </div>
+                        <div
+                          style={{ color: themeColors.textMuted, fontSize: 12, marginTop: 22 }}
+                        >
+                          in bank:{" "}
+                          {activeItem.payroll.creditBank
+                            ? activeItem.payroll.creditBank.toFixed(2)
+                            : "0.00"}
+                        </div>
+                      </div>
+                    </Col>
+                  </Row>
+
+                  {/* Warning Banner */}
+                  {activeItem.shortDaysSummary && (
+                    <div
+                      style={{
+                        background: themeColors.bannerBg,
+                        border: themeColors.bannerBorder,
+                        borderRadius: 10,
+                        padding: "14px 20px",
+                        marginBottom: 20,
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 12,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: 12,
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: 18,
+                            color: themeColors.bannerTitle,
+                            lineHeight: 1.2,
+                          }}
+                        >
+                          ⚠️
+                        </span>
+                        <div>
+                          <div
+                            style={{
+                              color: themeColors.bannerTitle,
+                              fontWeight: 600,
+                              fontSize: 14,
+                            }}
+                          >
+                            {dayjs(
+                              activeItem.shortDaysSummary.lastShortDay.date,
+                            ).format("ddd, D MMM")}{" "}
+                            had the lowest hours:{" "}
+                            {activeItem.shortDaysSummary.lastShortDay
+                              .presentHoursFormatted
+                              ? activeItem.shortDaysSummary.lastShortDay.presentHoursFormatted.replace(
+                                  /:00$/,
+                                  "",
+                                )
+                              : "0:00"}{" "}
+                            worked,{" "}
+                            {activeItem.shortDaysSummary.lastShortDay
+                              .hoursShortByFormatted
+                              ? activeItem.shortDaysSummary.lastShortDay.hoursShortByFormatted.replace(
+                                  /:00$/,
+                                  "",
+                                )
+                              : "0:00"}{" "}
+                            short.
+                          </div>
+                          <div
+                            style={{
+                              color: themeColors.bannerText,
+                              fontSize: 13,
+                              marginTop: 4,
+                            }}
+                          >
+                            Add{" "}
+                            {activeItem.shortDaysSummary.netDeficitFormatted
+                              ? activeItem.shortDaysSummary.netDeficitFormatted.replace(
+                                  /:00$/,
+                                  "",
+                                )
+                              : "0:00"}{" "}
+                            (after using the{" "}
+                            {activeItem.shortDaysSummary.bankFormatted
+                              ? activeItem.shortDaysSummary.bankFormatted.replace(
+                                  /:00$/,
+                                  "",
+                                )
+                              : "0:00"}{" "}
+                            bank) to bring every present day to a full 1.0.
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        type="primary"
+                        style={{
+                          background: "#2563eb",
+                          borderColor: "#2563eb",
+                          borderRadius: 8,
+                          fontWeight: 600,
+                          height: 36,
+                          padding: "0 16px",
+                        }}
+                        onClick={() =>
+                          openEdit(activeItem.shortDaysSummary.lastShortDay)
+                        }
+                      >
+                        Edit{" "}
+                        {dayjs(
+                          activeItem.shortDaysSummary.lastShortDay.date,
+                        ).format("D MMM")}
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* Filter Pills & Search Bar */}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      marginBottom: 16,
+                      flexWrap: "wrap",
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {[
+                        { key: "all", label: `All ${activeCounts.all}` },
+                        { key: "short", label: `Short ${activeCounts.short}` },
+                        { key: "low", label: `Low ${activeCounts.low}` },
+                        { key: "absent", label: `Leave ${activeCounts.absent}` },
+                        { key: "extra", label: `Extra ${activeCounts.extra}` },
+                        { key: "full", label: `Full ${activeCounts.full}` },
+                        { key: "filled", label: `Filled ${activeCounts.filled}` },
+                      ].map((f) => {
+                        const isSelected = tableFilter === f.key;
+                        const isAbsentWithCount =
+                          f.key === "absent" && activeCounts.absent > 0;
+                        let pillBg = isSelected
+                          ? isAbsentWithCount
+                            ? "#dc2626"
+                            : darkMode ? "#1d4ed8" : "#2563eb"
+                          : themeColors.inactivePillBg;
+                        let pillText = isSelected
+                          ? "#ffffff"
+                          : isAbsentWithCount
+                          ? darkMode ? "#f87171" : "#dc2626"
+                          : themeColors.inactivePillText;
+                        let pillBorder = isSelected
+                          ? "none"
+                          : isAbsentWithCount
+                          ? darkMode
+                            ? "1px solid rgba(239, 68, 68, 0.5)"
+                            : "1px solid #fca5a5"
+                          : themeColors.inactivePillBorder;
+
+                        return (
+                          <button
+                            key={f.key}
+                            onClick={() => setTableFilter(f.key)}
+                            style={{
+                              background: pillBg,
+                              color: pillText,
+                              border: pillBorder,
+                              boxShadow: isSelected
+                                ? darkMode
+                                  ? "none"
+                                  : "0 1px 3px rgba(37,99,235,0.3)"
+                                : darkMode
+                                ? "none"
+                                : "0 1px 2px rgba(0,0,0,0.03)",
+                              borderRadius: 20,
+                              padding: "5px 14px",
+                              fontSize: 12,
+                              fontWeight: isSelected ? 600 : 500,
+                              cursor: "pointer",
+                              transition: "all 0.15s",
+                            }}
+                          >
+                            {f.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div
+                      style={{ display: "flex", gap: 8, alignItems: "center" }}
+                    >
+                      <Input
+                        placeholder="Search date..."
+                        prefix={<SearchOutlined style={{ color: themeColors.textMuted }} />}
+                        value={tableSearch}
+                        onChange={(e) => setTableSearch(e.target.value)}
+                        style={{
+                          background: themeColors.searchBg,
+                          borderColor: themeColors.searchBorder,
+                          color: themeColors.searchText,
+                          borderRadius: 8,
+                          width: 170,
+                        }}
+                        allowClear
+                      />
+                      <Button
+                        size="small"
+                        onClick={() => setDetailedView(!detailedView)}
+                        style={{
+                          background: detailedView ? "#2563eb" : themeColors.btnBg,
+                          borderColor: detailedView ? "#2563eb" : themeColors.borderLight,
+                          color: detailedView ? "#fff" : themeColors.btnText,
+                          borderRadius: 8,
+                          fontSize: 12,
+                        }}
+                      >
+                        {detailedView ? "Summary View" : "Detailed Columns"}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Attendance Table */}
+                  {detailedView ? (
+                    <Table
+                      className="screenshot-table"
+                      columns={activeItem.dynamicColumns}
+                      dataSource={displayedRecords}
+                      rowKey={(rec) =>
+                        rec.id || `${rec.employeeId || rec.employee}-${rec.date}`
+                      }
+                      scroll={{ x: 2140 }}
+                      sticky
+                      pagination={{ pageSize: 31, showSizeChanger: true }}
+                      rowClassName={(record) => {
+                        if (record.isFilled)
+                          return darkMode
+                            ? "dark-filled-row"
+                            : "light-filled-row";
+                        if (record.statusType === "absent" || record.isMissing)
+                          return darkMode
+                            ? "dark-absent-row"
+                            : "light-absent-row";
+                        if (record.isEdited)
+                          return darkMode ? "dark-edited-row" : "edited-row";
+                        const d = dayjs(
+                          record.date,
+                          [
+                            "YYYY-MM-DD",
+                            "DD-MM-YYYY",
+                            "MM/DD/YYYY",
+                            "DD/MM/YYYY",
+                            "YYYY/MM/DD",
+                          ],
+                          true,
+                        );
+                        const isWeekend =
+                          d.isValid() && (d.day() === 0 || d.day() === 6);
+                        if (isWeekend)
+                          return darkMode ? "dark-weekend-row" : "weekend-row";
+                        if (record.isBoosted) return "";
+                        if (record.dailyMinutes < 180)
+                          return darkMode
+                            ? "dark-low-hours-row"
+                            : "low-hours-row";
+                        return "";
+                      }}
+                    />
+                  ) : (
+                    <Table
+                      className="screenshot-table"
+                      columns={cleanColumns}
+                      dataSource={displayedRecords}
+                      rowKey={(rec) =>
+                        rec.id || `${rec.employeeId || rec.employee}-${rec.date}`
+                      }
+                      pagination={false}
+                      rowClassName={(r) => {
+                        if (r.isFilled)
+                          return darkMode
+                            ? "dark-filled-row"
+                            : "light-filled-row";
+                        if (r.statusType === "absent" || r.isMissing)
+                          return darkMode
+                            ? "dark-absent-row"
+                            : "light-absent-row";
+                        return "";
+                      }}
+                      style={{
+                        background: themeColors.bgCard,
+                        borderRadius: 8,
+                        border: darkMode ? "none" : `1px solid ${themeColors.border}`,
+                        overflow: "hidden",
+                      }}
+                    />
+                  )}
+
+                  {/* Table Footer */}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "16px 8px",
+                      color: themeColors.textMuted,
+                      fontSize: 13,
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <div>
+                      Showing {displayedRecords.length} of{" "}
+                      {activeRecords.length} days
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: "inline-block",
+                          width: 8,
+                          height: 8,
+                          background: darkMode ? "#c084fc" : "#9333ea",
+                          borderRadius: 2,
+                        }}
+                      />
+                      <span>
+                        Filled: short day topped up with extra hours from another day
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
           )}
 
           <Modal
@@ -3278,6 +5915,24 @@ export default function AdminDashboard() {
             footer={null}
             onCancel={() => setEditOpen(false)}
           >
+            {currentRecord && !currentRecord.isLeave && (
+              <Alert
+                style={{ marginBottom: 16 }}
+                type={
+                  currentRecord.adjustedPresentDays === 1 &&
+                  currentRecord.presentDays < 1
+                    ? "success"
+                    : "info"
+                }
+                showIcon
+                message={
+                  currentRecord.adjustedPresentDays === 1 &&
+                  currentRecord.presentDays < 1
+                    ? `Full Day achieved: ${currentRecord.timeFilledFormatted || currentRecord.hoursShortByFormatted} filled from extra hours.`
+                    : `Present Hours: ${currentRecord.presentHoursFormatted || "0:00:00"} / 8:00:00 | Time needed to fill for Full Day: ${currentRecord.totalRemainingHoursFormatted || currentRecord.hoursShortByFormatted || "0:00:00"}`
+                }
+              />
+            )}
             <Form layout="vertical" form={form} onFinish={handleUpdate}>
               <Row gutter={16}>
                 <Col span={12}>
@@ -3657,41 +6312,163 @@ export default function AdminDashboard() {
           {/* INCENTIVE MODAL */}
           <Modal
             open={incentiveModalOpen}
-            title={`Add Incentive - ${selectedEmpForIncentive?.employeeName}`}
-            footer={null}
-            onCancel={() => setIncentiveModalOpen(false)}
-          >
-            <Form
-              form={incentiveForm}
-              onFinish={handleSaveIncentive}
-              layout="vertical"
-            >
-              <Form.Item
-                name="amount"
-                label="Incentive Amount"
-                rules={[{ required: true, message: "Please enter amount" }]}
-              >
-                <InputNumber
-                  style={{ width: "100%" }}
-                  placeholder="e.g. 5000"
-                  formatter={(value) =>
-                    `₹ ${value}`.replace(/\B(?=(\d{3})+(?!\d))/g, ",")
-                  }
-                  parser={(value) => value.replace(/₹\s?|(,*)/g, "")}
-                />
-              </Form.Item>
-              <div style={{ textAlign: "right" }}>
-                <Button
-                  onClick={() => setIncentiveModalOpen(false)}
-                  style={{ marginRight: 8 }}
-                >
-                  Cancel
-                </Button>
-                <Button type="primary" htmlType="submit">
-                  Save Incentive
-                </Button>
+            title={
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span>Add Incentive</span>
+                {selectedEmpForIncentive?.employeeName && (
+                  <span
+                    style={{
+                      fontSize: 13,
+                      color: themeColors.textSecondary,
+                      fontWeight: 400,
+                    }}
+                  >
+                    · {selectedEmpForIncentive.employeeName} (ID{" "}
+                    {selectedEmpForIncentive.employeeId})
+                  </span>
+                )}
               </div>
-            </Form>
+            }
+            footer={null}
+            onCancel={() => {
+              setIncentiveModalOpen(false);
+              incentiveForm.resetFields();
+            }}
+          >
+            {(() => {
+              if (!selectedEmpForIncentive) return null;
+              const mStr = selectedMonth ? selectedMonth.format("YYYY-MM") : "";
+              const iKey = `${selectedEmpForIncentive.employeeId}_${mStr}`;
+              const incRaw = incentives[iKey];
+              let incList = [];
+              if (Array.isArray(incRaw)) incList = incRaw;
+              else if (typeof incRaw === "number")
+                incList = [{ id: "legacy", amount: incRaw }];
+
+              const totalExisting = incList.reduce(
+                (sum, item) => sum + (Number(item?.amount) || 0),
+                0,
+              );
+
+              return (
+                <div>
+                  {incList.length > 0 && (
+                    <div
+                      style={{
+                        marginBottom: 16,
+                        padding: "10px 14px",
+                        background: darkMode
+                          ? "rgba(255, 255, 255, 0.04)"
+                          : "#f8fafc",
+                        borderRadius: 8,
+                        border: darkMode
+                          ? "1px solid rgba(255, 255, 255, 0.08)"
+                          : "1px solid #e2e8f0",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          marginBottom: 8,
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: 12,
+                            color: themeColors.textSecondary,
+                            fontWeight: 500,
+                          }}
+                        >
+                          Existing Incentives ({selectedMonth ? selectedMonth.format("MMMM YYYY") : ""}):
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 700,
+                            color: darkMode ? "#fbbf24" : "#d97706",
+                          }}
+                        >
+                          Total: +{formatCurrency(totalExisting)}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        {incList.map((inc, i) => (
+                          <Tag
+                            key={inc.id || i}
+                            color="gold"
+                            closable
+                            onClose={(e) => {
+                              e.preventDefault();
+                              handleDeleteIncentive(
+                                selectedEmpForIncentive.employeeId,
+                                inc.id,
+                              );
+                            }}
+                            style={{ margin: 0, padding: "2px 8px", fontSize: 12 }}
+                          >
+                            +₹{Number(inc.amount).toLocaleString()}
+                          </Tag>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <Form
+                    form={incentiveForm}
+                    onFinish={handleSaveIncentive}
+                    layout="vertical"
+                  >
+                    <Form.Item
+                      name="amount"
+                      label="Incentive Amount"
+                      rules={[
+                        { required: true, message: "Please enter amount" },
+                        {
+                          validator: (_, val) => {
+                            if (!val || Number(val) <= 0) {
+                              return Promise.reject(
+                                new Error("Amount must be greater than 0"),
+                              );
+                            }
+                            return Promise.resolve();
+                          },
+                        },
+                      ]}
+                    >
+                      <InputNumber
+                        style={{ width: "100%" }}
+                        placeholder="e.g. 5000"
+                        min={1}
+                        formatter={(value) =>
+                          value
+                            ? `₹ ${value}`.replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+                            : ""
+                        }
+                        parser={(value) =>
+                          value ? value.replace(/₹\s?|(,*)/g, "") : ""
+                        }
+                      />
+                    </Form.Item>
+                    <div style={{ textAlign: "right", marginTop: 16 }}>
+                      <Button
+                        onClick={() => {
+                          setIncentiveModalOpen(false);
+                          incentiveForm.resetFields();
+                        }}
+                        style={{ marginRight: 8 }}
+                      >
+                        Cancel
+                      </Button>
+                      <Button type="primary" htmlType="submit">
+                        Save Incentive
+                      </Button>
+                    </div>
+                  </Form>
+                </div>
+              );
+            })()}
           </Modal>
 
           {/* ADJUSTMENT MODAL */}
