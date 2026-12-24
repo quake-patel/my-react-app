@@ -1,6 +1,6 @@
 import { getAuth, setPersistence, browserLocalPersistence } from "firebase/auth";
 import { getFirestore } from "firebase/firestore";
-// import { getDatabase } from "firebase/database";
+import { getDatabase } from "firebase/database";
 import { initializeApp } from "firebase/app";
 
 const firebaseConfig = {
@@ -20,4 +20,4 @@ setPersistence(auth, browserLocalPersistence).catch((error) => {
 });
 
 export const db = getFirestore(app);
-// export const realtimeDb = getDatabase(app);
+export const realtimeDb = getDatabase(app);

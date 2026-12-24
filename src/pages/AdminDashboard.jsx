@@ -56,6 +56,7 @@ import {
   FileExcelOutlined,
   SearchOutlined,
   TableOutlined,
+  SyncOutlined,
 } from "@ant-design/icons";
 import * as XLSX from "xlsx";
 import Papa from "papaparse";
@@ -63,7 +64,8 @@ import dayjs from "dayjs";
 import ChatDrawer from "../components/ChatDrawer";
 import customParseFormat from "dayjs/plugin/customParseFormat";
 import isSameOrBefore from "dayjs/plugin/isSameOrBefore";
-import { db, auth } from "../firebase";
+import { db, auth, realtimeDb } from "../firebase";
+import { ref, get, child } from "firebase/database";
 import {
   collection,
   addDoc,
@@ -742,6 +744,7 @@ export default function AdminDashboard() {
   const [contextRecords, setContextRecords] = useState([]); // Stores extended range for calculations
 
   const [uploading, setUploading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [viewMode, setViewMode] = useState("table");
   const [editOpen, setEditOpen] = useState(false);
   const [currentRecord, setCurrentRecord] = useState(null);
@@ -1095,6 +1098,118 @@ export default function AdminDashboard() {
       },
     });
     return false;
+  };
+
+  /* ================= DEVICE SYNC (RTDB) ================= */
+  const handleSyncFromDevice = async () => {
+    setSyncing(true);
+    try {
+      const dbRef = ref(realtimeDb);
+      const snapshot = await get(child(dbRef, `attendance`));
+
+      if (snapshot.exists()) {
+        const rawData = snapshot.val();
+        // Group by Employee + Date
+        const grouped = {};
+
+        Object.values(rawData).forEach((record) => {
+          const empId = record.EMP_CODE;
+          const rawDate = record.PUNCH_DATE; // e.g., "16-10-2025"
+          const time = record.PUNCH_TIME; // e.g., "16:26:56"
+
+          if (!empId || !rawDate || !time) return;
+
+          // Parse Date to YYYY-MM-DD
+          const d = dayjs(
+            rawDate,
+            ["DD-MM-YYYY", "YYYY-MM-DD", "MM-DD-YYYY"],
+            false,
+          );
+          if (!d.isValid()) return;
+          const dateKey = d.format("YYYY-MM-DD");
+
+          const key = `${empId}_${dateKey}`;
+          if (!grouped[key]) {
+            grouped[key] = {
+              employeeId: String(empId),
+              date: dateKey,
+              times: [],
+              name: `${record.FIRST_NAME || ""} ${record.LAST_NAME || ""}`.trim(),
+            };
+          }
+          // Parse Time to HH:mm
+          const t = String(time).substring(0, 5); // "16:26"
+          if (!grouped[key].times.includes(t)) {
+            grouped[key].times.push(t);
+          }
+        });
+
+        let successCount = 0;
+        const updates = Object.values(grouped).map(async (group) => {
+          // Generate IDs
+          const safeEmpId = String(group.employeeId || "").replace(
+            /[^a-zA-Z0-9]/g,
+            "_",
+          );
+          const safeDate = String(group.date || "").replace(
+            /[^a-zA-Z0-9-]/g,
+            "_",
+          );
+          const uniqueId = `${safeEmpId}_${safeDate}`;
+
+          const docRef = doc(db, "punches", uniqueId);
+          const docSnap = await getDoc(docRef);
+
+          // MERGE LOGIC: Combine existing times with new times
+          let finalTimes = [...group.times];
+          let isEdited = false;
+
+          if (docSnap.exists()) {
+            const data = docSnap.data();
+            const existingTimes = data.punchTimes || [];
+            isEdited = data.isEdited || false;
+
+            // Combine and Deduplicate
+            finalTimes = [...new Set([...existingTimes, ...group.times])];
+          }
+
+          // Sort times for correct IN/OUT calc
+          finalTimes.sort();
+
+          const { inTime, outTime, totalHours } = calculateTimes(finalTimes);
+
+          const docData = {
+            employeeId: group.employeeId,
+            employee: group.name
+              ? `${group.name} (${group.employeeId})`
+              : group.employeeId,
+            date: group.date,
+            numberOfPunches: finalTimes.length,
+            punchTimes: finalTimes,
+            inTime,
+            outTime,
+            hours: totalHours,
+            syncedAt: new Date().toISOString(),
+            source: "device_sync",
+            isEdited, // Preserve edited status if it was already edited
+          };
+
+          // Merge true to update existing records without wiping other fields
+          await setDoc(docRef, docData, { merge: true });
+          successCount++;
+        });
+
+        await Promise.all(updates);
+        message.success(`Synced ${successCount} daily records from Device!`);
+        fetchData(); // Refresh View
+      } else {
+        message.info("No data available in Device Database");
+      }
+    } catch (error) {
+      console.error(error);
+      message.error("Failed to sync from device");
+    }
+    setSyncing(false);
   };
 
   const handleLogout = async () => {
@@ -4189,6 +4304,24 @@ export default function AdminDashboard() {
                     Upload CSV
                   </Button>
                 </Upload>
+                <Button
+                  icon={<SyncOutlined spin={syncing} />}
+                  onClick={handleSyncFromDevice}
+                  loading={syncing}
+                  style={{
+                    background: darkMode
+                      ? "rgba(124, 58, 237, 0.2)"
+                      : "#f5f3ff",
+                    borderColor: "#7c3aed",
+                    color: darkMode ? "#c4b5fd" : "#6d28d9",
+                    borderRadius: 8,
+                    fontWeight: 600,
+                    height: 36,
+                    padding: "0 16px",
+                  }}
+                >
+                  Sync Device
+                </Button>
                 <DatePicker.MonthPicker
                   value={selectedMonth}
                   onChange={setSelectedMonth}
